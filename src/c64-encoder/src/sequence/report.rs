@@ -90,6 +90,14 @@ pub fn annotate_timing(
     let frame_ms = refreshes_per_frame as f32 * 20.0;
 
     for report in reports.iter_mut() {
+        if state.boot_resources.contains(&report.resource_id) {
+            // The cold-start transfer has no frame budget to overlap; it is a
+            // deliberate boot hold, not an underrun risk.
+            report.lead_frames = Some(0);
+            report.margin_ms = None;
+            report.status = TimingStatus::Boot;
+            continue;
+        }
         if let Some(lead_frames) = state.lead_frames.get(&report.resource_id).copied() {
             report.lead_frames = Some(lead_frames);
             let available_ms = lead_frames as f32 * frame_ms;
@@ -108,27 +116,38 @@ pub fn annotate_timing(
 
 #[derive(Default)]
 struct TimingWalkState {
-    pending: Option<(ResourceId, u16)>,
+    pending: Option<(ResourceId, u16, bool)>,
+    boot_candidate: bool,
+    boot_resources: std::collections::BTreeSet<ResourceId>,
     lead_frames: std::collections::BTreeMap<ResourceId, u16>,
 }
 
 fn walk_steps(steps: &[SequenceStep], state: &mut TimingWalkState) {
     for step in steps {
         match step {
+            SequenceStep::Init => {
+                state.boot_candidate = true;
+            }
             SequenceStep::Load(resource) => {
-                state.pending = Some((*resource, 0));
+                state.pending = Some((*resource, 0, state.boot_candidate));
             }
             SequenceStep::StreamPart { next, frames, .. } => {
+                state.boot_candidate = false;
                 state.lead_frames.insert(*next, *frames);
             }
             SequenceStep::PlayFrames { count, .. } => {
-                if let Some((_, lead)) = state.pending.as_mut() {
+                if let Some((_, lead, _)) = state.pending.as_mut() {
                     *lead = lead.saturating_add(*count);
                 }
             }
             SequenceStep::WaitLoaded => {
-                if let Some((resource, lead)) = state.pending.take() {
-                    state.lead_frames.insert(resource, lead);
+                if let Some((resource, lead, boot)) = state.pending.take() {
+                    if boot && lead == 0 {
+                        state.boot_resources.insert(resource);
+                    } else {
+                        state.lead_frames.insert(resource, lead);
+                    }
+                    state.boot_candidate = false;
                 }
             }
             SequenceStep::RepeatCount { body, .. } | SequenceStep::RepeatUntil { body, .. } => {

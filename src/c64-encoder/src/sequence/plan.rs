@@ -19,6 +19,8 @@ pub struct MasterPlannerConfig {
     pub interleave: u8,
     pub usable_sector_zero: bool,
     pub throughput_bytes_per_second: u32,
+    /// Fixed U1/turnaround cost added per sector in the timing report.
+    pub sector_fixed_overhead_ms: u16,
     pub refreshes_per_frame: u8,
     pub safety_margin_frames: u8,
 }
@@ -34,6 +36,7 @@ impl Default for MasterPlannerConfig {
             interleave: 7,
             usable_sector_zero: false,
             throughput_bytes_per_second: 4096,
+            sector_fixed_overhead_ms: 8,
             refreshes_per_frame: 4,
             safety_margin_frames: 2,
         }
@@ -452,7 +455,8 @@ impl MasterPlanner {
                 constants.insert(format!("FRAMES_{symbol}"), frame.frame_count());
             }
 
-            let need_ms = (sector_count as f32 * 256.0 * 1000.0) / self.config.throughput_bytes_per_second as f32;
+            let payload_ms = (sector_count as f32 * 256.0 * 1000.0) / self.config.throughput_bytes_per_second as f32;
+            let need_ms = payload_ms + sector_count as f32 * self.config.sector_fixed_overhead_ms as f32;
             reports.push(ResourceReport {
                 resource_id: resource.id,
                 name: resource.name.clone(),

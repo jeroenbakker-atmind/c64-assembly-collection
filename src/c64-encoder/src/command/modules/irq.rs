@@ -67,6 +67,7 @@ impl DecoderModule for Irq {
                             .lda_addr("VIC2_IRQ_STATUS")
                             .and_imm(0b0000_0001)
                             .beq_addr("engine__irq__nmi_handler__no_raster")
+                            .inc_addr("REFRESH_STOLEN_REFRESHES")
                             .jsr_addr("engine__refresh__on_refresh")
                             .lda_imm(0b1111_1111)
                             .sta_addr("VIC2_IRQ_STATUS")

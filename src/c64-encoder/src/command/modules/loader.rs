@@ -138,9 +138,11 @@ impl DecoderModule for Loader {
                 FunctionBuilder::default()
                     .name("engine__loader__wait_loaded")
                     .doc(&[
-                        "Spin until the in-flight load reports completion.",
+                        "Spin until the in-flight load reaches a terminal state.",
                         "",
                         "This only polls the status byte; it never clears a latch or re-arms a load.",
+                        "Returns C=0 on success and C=1 when DONE|ERROR was observed. The emitter",
+                        "branches the failure case to its abort block instead of playing partial data.",
                     ])
                     .instructions(
                         InstructionBuilder::default()
@@ -148,6 +150,13 @@ impl DecoderModule for Loader {
                             .lda_addr("LOADER_STATUS")
                             .and_imm(LOADER_STATUS_DONE)
                             .beq_addr("engine__loader__wait_loaded__next")
+                            .lda_addr("LOADER_STATUS")
+                            .and_imm(LOADER_STATUS_ERROR)
+                            .bne_addr("engine__loader__wait_loaded__error")
+                            .clc()
+                            .rts()
+                            .label("engine__loader__wait_loaded__error")
+                            .sec()
                             .rts()
                             .build(),
                     )

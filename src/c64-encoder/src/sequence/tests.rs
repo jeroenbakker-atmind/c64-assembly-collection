@@ -7,7 +7,7 @@ use crate::builder::{demo::DemoBuilder, frame::FrameBuilder};
 use super::{
     model::{Condition, Sequence},
     plan::{MasterPlanner, MasterPlannerConfig, ResourcePlan},
-    report::ResourceReport,
+    report::{ResourceReport, TimingStatus},
     SequenceEmitter,
 };
 
@@ -208,6 +208,14 @@ fn validation_allows_replaying_a_loaded_part_while_another_load_is_pending() {
         .repeat_until(Condition::LoadComplete, |body| body.wait_loaded())
         .end();
     assert!(SequenceEmitter::validate(&completing_load_in_loop).is_err());
+
+    let busy_wait_only = Sequence::new("bad")
+        .init()
+        .load(plan.id("act1_p1"))
+        .repeat_until(Condition::LoadComplete, |body| body)
+        .wait_loaded()
+        .end();
+    assert!(SequenceEmitter::validate(&busy_wait_only).is_err());
 }
 
 #[test]
@@ -224,10 +232,15 @@ fn stream_part_emits_load_replay_loop_and_wait() {
     assert!(text.contains("    jsr engine__condition__load_complete"));
     assert!(text.contains("    beq seq_stream_0_done"));
     assert!(text.contains("    jsr engine__resource__use"));
-    assert!(text.contains("    jsr engine__frame__play_n"));
-    assert!(text.contains("    jmp seq_stream_0"));
+    assert!(text.contains("    sta SEQUENCE_REMAINING_LO"));
+    assert!(text.contains("    sta SEQUENCE_REMAINING_HI"));
+    assert!(text.contains(
+        "    jsr engine__frame__play_n\n    lda SEQUENCE_REMAINING_LO\n    bne seq_stream_0_borrow\n    dec SEQUENCE_REMAINING_HI\nseq_stream_0_borrow:\n    dec SEQUENCE_REMAINING_LO\n    jmp seq_stream_0"
+    ));
     assert!(text.contains("seq_stream_0_done:"));
     assert!(text.contains("    jsr engine__loader__wait_loaded"));
+    assert!(text.contains("    bcc seq_wait_ok_"));
+    assert!(text.contains("    jmp seq_error_abort"));
 
     let instructions = SequenceEmitter::new(&plan).emit(&sequence).unwrap();
     assert_eq!(
@@ -365,6 +378,7 @@ fn reports_get_lead_frames_from_the_sequence() {
     let sequence = Sequence::new("intro")
         .init()
         .load(plan.id("music0"))
+        .play(plan.id("act1_p1"), 0, 31)
         .wait_loaded()
         .load(plan.id("act1_p0"))
         .play(plan.id("act1_p1"), 0, 20)
@@ -376,6 +390,22 @@ fn reports_get_lead_frames_from_the_sequence() {
     assert_eq!(plan.reports[0].lead_frames, Some(31));
     assert!(plan.reports[0].margin_ms.is_some());
     assert!(ResourceReport::markdown_table(&plan.reports).contains("music0"));
+}
+
+#[test]
+fn cold_start_wait_is_reported_as_boot() {
+    let mut plan = example_plan();
+    let sequence = Sequence::new("intro")
+        .init()
+        .load(plan.id("act1_p0"))
+        .wait_loaded()
+        .play(plan.id("act1_p0"), 0, plan.frames("act1_p0"))
+        .end();
+
+    plan.annotate_timing(&sequence);
+    assert_eq!(plan.reports[0].lead_frames, Some(0));
+    assert_eq!(plan.reports[0].margin_ms, None);
+    assert_eq!(plan.reports[0].status, TimingStatus::Boot);
 }
 
 #[test]

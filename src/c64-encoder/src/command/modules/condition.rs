@@ -3,7 +3,7 @@ use c64_assembler::{
     Module,
 };
 
-use super::LOADER_STATUS_BUSY;
+use super::{LOADER_STATUS_BUSY, LOADER_STATUS_DONE, LOADER_STATUS_ERROR};
 use crate::command::DecoderModule;
 
 pub const MUSIC_POSITION_ADDR: u16 = 0x3E00;
@@ -90,20 +90,25 @@ impl DecoderModule for Condition {
                 FunctionBuilder::default()
                     .name("engine__condition__load_complete")
                     .doc(&[
-                        "Return Z=1 when no load is busy.",
+                        "Return Z=1 when the active load reached a terminal state.",
                         "",
                         "Used by `RepeatUntil(LoadComplete)` to keep the previous part animating",
-                        "while the next resource arrives.",
+                        "while the next resource arrives. DONE|ERROR is terminal too so a failed",
+                        "transfer reaches `engine__loader__wait_loaded` and its abort path instead",
+                        "of spinning here; BUSY always means 'keep waiting'.",
                     ])
                     .instructions(
                         InstructionBuilder::default()
                             .lda_addr("LOADER_STATUS")
                             .and_imm(LOADER_STATUS_BUSY)
-                            .beq_addr("engine__condition__load_complete__idle")
-                            .lda_imm(1)
-                            .rts()
-                            .label("engine__condition__load_complete__idle")
+                            .bne_addr("engine__condition__load_complete__busy")
+                            .lda_addr("LOADER_STATUS")
+                            .and_imm(LOADER_STATUS_DONE | LOADER_STATUS_ERROR)
+                            .beq_addr("engine__condition__load_complete__busy")
                             .lda_imm(0)
+                            .rts()
+                            .label("engine__condition__load_complete__busy")
+                            .lda_imm(1)
                             .rts()
                             .build(),
                     )

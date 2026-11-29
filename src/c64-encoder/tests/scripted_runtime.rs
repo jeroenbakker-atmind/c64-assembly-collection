@@ -682,6 +682,7 @@ fn nmi_handler_saves_its_own_frame_and_a_timer_b_handoff_flag() -> AssemblerResu
         .define_address("CIA2_TIMER_B_HI", 0xDD07)
         .define_address("ENGINE_NMI_ACTIVE", 0x3E31)
         .define_address("ENGINE_NMI_TIMER_B_PENDING", ENGINE_NMI_TIMER_B_PENDING)
+        .define_address("REFRESH_STOLEN_REFRESHES", 0x3E3A)
         .define_address("LOADER_STATUS", 0x80)
         .define_address("VIC2_IRQ_STATUS", 0xD019)
         .define_address("C64_IRQ_EPLOGUE", 0xEA81)
@@ -697,7 +698,9 @@ fn nmi_handler_saves_its_own_frame_and_a_timer_b_handoff_flag() -> AssemblerResu
     // Dense loader NMIs can postpone the raster IRQ indefinitely, so each NMI
     // acknowledges a pending raster latch and keeps the refresh countdown moving.
     assert!(source.contains("  lda VIC2_IRQ_STATUS\n  and #$01\n  beq engine__irq__nmi_handler__no_raster"));
-    assert!(source.contains("  jsr engine__refresh__on_refresh\n  lda #$FF\n  sta VIC2_IRQ_STATUS"));
+    assert!(source.contains(
+        "  inc REFRESH_STOLEN_REFRESHES\n  jsr engine__refresh__on_refresh\n  lda #$FF\n  sta VIC2_IRQ_STATUS"
+    ));
     assert!(source.contains(
         "engine__irq__nmi_handler__no_raster:\n  lda ENGINE_NMI_ACTIVE\n  cmp #$01\n  bne engine__irq__nmi_handler__nested"
     ));
@@ -741,6 +744,7 @@ fn nmi_handler_schedules_the_next_phase_only_while_busy() -> AssemblerResult<()>
         .define_address("CIA2_TIMER_B_HI", 0xDD07)
         .define_address("ENGINE_NMI_ACTIVE", 0x3E31)
         .define_address("ENGINE_NMI_TIMER_B_PENDING", ENGINE_NMI_TIMER_B_PENDING)
+        .define_address("REFRESH_STOLEN_REFRESHES", 0x3E3A)
         .define_address("LOADER_STATUS", LOADER_STATUS)
         .define_address("LOADER_TEST_CALLS", LOADER_TEST_CALLS)
         .define_address("VIC2_IRQ_STATUS", 0xD019)
@@ -802,6 +806,7 @@ fn nested_nmi_entry_does_not_run_the_loader_or_disturb_the_owner_stack() -> Asse
         .define_address("CIA2_TIMER_B_HI", 0xDD07)
         .define_address("ENGINE_NMI_ACTIVE", 0x3E31)
         .define_address("ENGINE_NMI_TIMER_B_PENDING", ENGINE_NMI_TIMER_B_PENDING)
+        .define_address("REFRESH_STOLEN_REFRESHES", 0x3E3A)
         .define_address("LOADER_STATUS", 0x80)
         .define_address("LOADER_TEST_CALLS", LOADER_TEST_CALLS)
         .define_address("VIC2_IRQ_STATUS", 0xD019)
@@ -864,6 +869,7 @@ fn timer_b_nmi_restarts_timer_a_without_running_the_loader() -> AssemblerResult<
         .define_address("CIA2_TIMER_B_HI", 0xDD07)
         .define_address("ENGINE_NMI_ACTIVE", 0x3E31)
         .define_address("ENGINE_NMI_TIMER_B_PENDING", ENGINE_NMI_TIMER_B_PENDING)
+        .define_address("REFRESH_STOLEN_REFRESHES", 0x3E3A)
         .define_address("LOADER_STATUS", 0x80)
         .define_address("LOADER_TEST_CALLS", LOADER_TEST_CALLS)
         .define_address("VIC2_IRQ_STATUS", 0xD019)
@@ -1063,8 +1069,45 @@ fn condition_routines_return_zero_flag_for_true() -> AssemblerResult<()> {
         .jsr_addr("engine__condition__load_complete")
         .raw(&[0xFF])
         .build();
-    assert!(run_condition_stub(load_complete.clone(), 0, 0, 0, 0)?);
-    assert!(!run_condition_stub(load_complete, 0, 0, 2, 0)?);
+    assert!(!run_condition_stub(load_complete.clone(), 0, 0, 0, 0)?);
+    assert!(run_condition_stub(load_complete.clone(), 0, 0, 1, 0)?);
+    assert!(!run_condition_stub(load_complete.clone(), 0, 0, 2, 0)?);
+    // DONE|ERROR is terminal so the emitter's abort path handles the failure
+    // instead of the replay loop spinning on a perpetual BUSY condition.
+    assert!(run_condition_stub(load_complete.clone(), 0, 0, 5, 0)?);
+    assert!(!run_condition_stub(load_complete, 0, 0, 7, 0)?);
+    Ok(())
+}
+
+#[test]
+fn wait_loaded_reports_failure_with_carry() -> AssemblerResult<()> {
+    let stub = InstructionBuilder::default()
+        .jsr_addr("engine__loader__wait_loaded")
+        .bcc_addr("wait_ok")
+        .inc_addr("TEST_ERROR_SEEN")
+        .label("wait_ok")
+        .raw(&[0xFF])
+        .build();
+    let application = ApplicationBuilder::default()
+        .define_address("CURRENT_PTR", 0xFE)
+        .define_address("TEST_ERROR_SEEN", STUB_COUNTER)
+        .add_loader_addresses()
+        .add_resource_addresses()
+        .module(ModuleBuilder::default().instructions(stub).build())
+        .module(resource_table_module())
+        .module(c64_encoder::command::modules::Resource::module())
+        .module(c64_encoder::command::modules::Loader::module())
+        .module(StubLoaderBackend::module())
+        .build()?;
+    application.validate()?;
+    let program = ProgramGenerator::default().generate(application)?;
+    let mut cpu = CPU::new(Memory::new(), Nmos6502);
+    cpu.memory.set_bytes(PROGRAM_ADDRESS, &program[2..]);
+    cpu.memory.set_byte(LOADER_STATUS, 5);
+    cpu.registers.program_counter = PROGRAM_ADDRESS;
+    cpu.run();
+
+    assert_eq!(cpu.memory.get_byte(STUB_COUNTER), 1);
     Ok(())
 }
 

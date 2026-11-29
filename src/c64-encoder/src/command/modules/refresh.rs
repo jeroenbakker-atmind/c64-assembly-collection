@@ -22,6 +22,8 @@ impl RefreshBuilder for ApplicationBuilder {
             .define_address("ENGINE_NMI_ACTIVE", 0x3E31)
             .define_address("ENGINE_NMI_TIMER_B_PENDING", 0x3E34)
             .define_address("REFRESH_WAIT_COUNT", 0x3E2F)
+            .define_address("REFRESH_LATE_FRAMES", 0x3E39)
+            .define_address("REFRESH_STOLEN_REFRESHES", 0x3E3A)
     }
 }
 
@@ -36,6 +38,12 @@ impl DecoderModule for Refresh {
                     .label("engine__refresh__remaining")
                     .comment("Refreshes still owed to the current frame; 0 means the interval completed.")
                     .raw(&[REFRESHES_PER_FRAME])
+                    .label("REFRESH_LATE_FRAMES")
+                    .comment("Frames whose decode consumed the whole four-refresh budget.")
+                    .raw(&[0])
+                    .label("REFRESH_STOLEN_REFRESHES")
+                    .comment("Raster refreshes serviced from the loader NMI instead of the raster IRQ.")
+                    .raw(&[0])
                     .label("engine__refresh__irq_vector_save")
                     .comment("Original KERNAL IRQ vector, restored on deinit.")
                     .raw(&[0x00; 2])
@@ -127,10 +135,12 @@ impl DecoderModule for Refresh {
                             .sta_addr("C64_IRQ_VECTOR")
                             .lda_imm_high("engine__irq__handler")
                             .sta_addr_offs("C64_IRQ_VECTOR", 1)
-                            .comment("Reset the NMI re-entrancy guard and Timer B handoff flag.")
+                            .comment("Reset the NMI re-entrancy guard, Timer B handoff, and refresh counters.")
                             .lda_imm(0)
                             .sta_addr("ENGINE_NMI_ACTIVE")
                             .sta_addr("ENGINE_NMI_TIMER_B_PENDING")
+                            .sta_addr("REFRESH_LATE_FRAMES")
+                            .sta_addr("REFRESH_STOLEN_REFRESHES")
                             .comment("CIA2 Timer A is an NMI source; install its vector separately.")
                             .lda_addr("C64_NMI_VECTOR")
                             .sta_addr("engine__refresh__nmi_vector_save")
@@ -187,12 +197,17 @@ impl DecoderModule for Refresh {
                         "",
                         "Polls the live countdown byte, so refreshes that arrive while decoding are",
                         "already accounted for. When it reaches 0, the countdown is increased by 4",
-                        "and the next frame can start immediately.",
+                        "and the next frame can start immediately. Entering with 0 is recorded in",
+                        "REFRESH_LATE_FRAMES so loader/NMI overhead is observable.",
                     ])
                     .instructions(
                         InstructionBuilder::default()
                             .lda_addr("engine__refresh__remaining")
-                            .bne_addr("engine__refresh__wait")
+                            .bne_addr("engine__refresh__wait__poll")
+                            .inc_addr("REFRESH_LATE_FRAMES")
+                            .label("engine__refresh__wait__poll")
+                            .lda_addr("engine__refresh__remaining")
+                            .bne_addr("engine__refresh__wait__poll")
                             .lda_imm(REFRESHES_PER_FRAME)
                             .sta_addr("engine__refresh__remaining")
                             .rts()

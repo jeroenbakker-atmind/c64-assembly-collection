@@ -7,7 +7,7 @@ use c64_assembler::{
 use c64_encoder::{
     builder::demo::DemoBuilder,
     command::modules::EngineBuilder,
-    sequence::{MasterPlanner, ResourceId, ResourcePlan, Sequence, SequenceEmitter},
+    sequence::{MasterPlanner, ResourceId, ResourcePlan, ResourceReport, Sequence, SequenceEmitter},
 };
 use cube_encoder::encode_act_demo;
 
@@ -44,6 +44,8 @@ fn build_intro_from_demos(act1: &DemoBuilder, act2: &DemoBuilder) -> AssemblerRe
     let sequence = build_sequence(&plan);
     plan.allocate_slots(&sequence)
         .expect("failed to allocate intro frame slots");
+    plan.annotate_timing(&sequence);
+    println!("{}", ResourceReport::markdown_table(&plan.reports));
     let application = build_application(&plan, &sequence)?;
     application.validate()?;
     let prg = ProgramGenerator::default().generate(application)?;
@@ -52,20 +54,6 @@ fn build_intro_from_demos(act1: &DemoBuilder, act2: &DemoBuilder) -> AssemblerRe
         program_end <= PROGRAM_LIMIT,
         "intro program ends at ${program_end:04X}; charset starts at ${PROGRAM_LIMIT:04X}"
     );
-
-    for report in &plan.reports {
-        println!(
-            "resource {:<12} id={:<2} frames={:<3} bytes={:<5} sectors={:<3} track={:<2} sector={:<2} ${:04X}",
-            report.name,
-            report.resource_id,
-            report.frame_count.unwrap_or_default(),
-            report.bytes,
-            report.sectors,
-            report.start.track,
-            report.start.sector,
-            report.dest,
-        );
-    }
 
     Ok(IntroBuild { prg, plan })
 }

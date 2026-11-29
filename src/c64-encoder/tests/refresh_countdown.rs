@@ -86,6 +86,26 @@ fn wait_reloads_four_refreshes_at_zero() -> AssemblerResult<()> {
 }
 
 #[test]
+fn wait_records_late_frame_when_budget_is_exhausted() -> AssemblerResult<()> {
+    let stub = InstructionBuilder::default()
+        .jsr_addr("engine__refresh__wait")
+        .raw(&[0xFF])
+        .build();
+    let program = build_refresh_program(stub)?;
+    let mut cpu = CPU::new(Memory::new(), Nmos6502);
+    cpu.memory.set_bytes(PROGRAM_ADDRESS, &program[2..]);
+    let base = PROGRAM_ADDRESS + 3 + 1;
+    cpu.memory.set_byte(base, 0);
+    cpu.registers.program_counter = PROGRAM_ADDRESS;
+    cpu.run();
+
+    assert_eq!(4, cpu.memory.get_byte(base));
+    assert_eq!(1, cpu.memory.get_byte(base + 1));
+    assert_eq!(0, cpu.memory.get_byte(base + 2));
+    Ok(())
+}
+
+#[test]
 fn engine_uses_irq_countdown_instead_of_vblank_polling() -> AssemblerResult<()> {
     let application = ApplicationBuilder::default()
         .include_vic2_defines()
@@ -121,6 +141,9 @@ fn engine_uses_irq_countdown_instead_of_vblank_polling() -> AssemblerResult<()> 
     assert!(source.contains("  lda #$FF\n  sta VIC2_IRQ_STATUS"));
     assert!(source.contains("  lda #$01\n  sta VIC2_IRQ_ENABLE"));
     assert!(source.contains("  lda VIC2_IRQ_STATUS\n  and #$01\n  beq engine__irq__handler__clear_latches"));
+    assert!(source
+        .contains("  lda engine__refresh__remaining\n  bne engine__refresh__wait__poll\n  inc REFRESH_LATE_FRAMES"));
+    assert!(source.contains("  inc REFRESH_STOLEN_REFRESHES\n  jsr engine__refresh__on_refresh"));
     assert!(source.contains("  jmp C64_IRQ_EPLOGUE"));
     assert_eq!(source.matches("  jsr engine__refresh__wait").count(), 2);
     assert!(source.contains("engine__refresh__wait_n:"));

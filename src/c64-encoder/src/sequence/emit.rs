@@ -23,6 +23,10 @@ impl std::fmt::Display for EmitError {
 
 impl std::error::Error for EmitError {}
 
+/// Shared cleanup target for `WaitLoaded` failures. A normal `End` supplies this
+/// label, so the abort path costs no extra cleanup code.
+const ERROR_ABORT_LABEL: &str = "seq_error_abort";
+
 /// Emits a Rust `Sequence` AST as ordinary 6502 assembler instructions.
 pub struct SequenceEmitter<'a> {
     plan: &'a ResourcePlan,
@@ -47,7 +51,10 @@ impl<'a> SequenceEmitter<'a> {
         self.validate_with_plan(sequence)?;
         let mut builder = InstructionBuilder::default();
         builder.label(&sequence.name);
-        self.emit_steps(&sequence.steps, &mut builder)?;
+        self.emit_steps(&sequence.steps, &mut builder, ERROR_ABORT_LABEL)?;
+        if !matches!(sequence.steps.last(), Some(SequenceStep::End)) {
+            self.emit_abort_block(&mut builder);
+        }
         Ok(builder.build())
     }
 
@@ -55,7 +62,10 @@ impl<'a> SequenceEmitter<'a> {
     pub fn emit_asm_text(&mut self, sequence: &Sequence) -> Result<String, EmitError> {
         self.validate_with_plan(sequence)?;
         let mut lines = vec![format!("{}:", sequence.name)];
-        self.emit_text_steps(&sequence.steps, &mut lines)?;
+        self.emit_text_steps(&sequence.steps, &mut lines, ERROR_ABORT_LABEL)?;
+        if !matches!(sequence.steps.last(), Some(SequenceStep::End)) {
+            self.emit_text_abort_block(&mut lines);
+        }
         Ok(lines.join("\n"))
     }
 
@@ -95,7 +105,12 @@ impl<'a> SequenceEmitter<'a> {
         }
     }
 
-    fn emit_steps(&mut self, steps: &[SequenceStep], builder: &mut InstructionBuilder) -> Result<(), EmitError> {
+    fn emit_steps(
+        &mut self,
+        steps: &[SequenceStep],
+        builder: &mut InstructionBuilder,
+        abort_label: &str,
+    ) -> Result<(), EmitError> {
         for step in steps {
             match step {
                 SequenceStep::Init => {
@@ -108,25 +123,43 @@ impl<'a> SequenceEmitter<'a> {
                     builder.lda_imm(*resource).jsr_addr("engine__loader__start");
                 }
                 SequenceStep::WaitLoaded => {
-                    builder.jsr_addr("engine__loader__wait_loaded");
+                    self.emit_wait_loaded(builder, abort_label);
                 }
                 SequenceStep::StreamPart { next, previous, frames } => {
                     let label = self.unique_label("stream");
                     let done_label = format!("{label}_done");
                     builder.lda_imm(*next).jsr_addr("engine__loader__start");
+                    builder
+                        .lda_imm(*frames as u8)
+                        .sta_addr("SEQUENCE_REMAINING_LO")
+                        .lda_imm((*frames >> 8) as u8)
+                        .sta_addr("SEQUENCE_REMAINING_HI");
+                    let borrow_label = format!("{label}_borrow");
                     builder.label(&label);
+                    builder
+                        .lda_addr("SEQUENCE_REMAINING_LO")
+                        .ora_addr("SEQUENCE_REMAINING_HI")
+                        .beq_addr(&done_label);
                     builder.jsr_addr("engine__condition__load_complete");
                     builder.beq_addr(&done_label);
+                    // Replay one frame at a time so load completion is observed
+                    // at the next frame boundary instead of after a whole part.
                     builder
                         .lda_imm(*previous)
                         .ldx_imm(0)
                         .ldy_imm(0)
                         .jsr_addr("engine__resource__use")
-                        .lda_imm(*frames as u8)
-                        .ldx_imm((*frames >> 8) as u8)
-                        .jsr_addr("engine__frame__play_n");
-                    builder.jmp_addr(&label).label(&done_label);
-                    builder.jsr_addr("engine__loader__wait_loaded");
+                        .lda_imm(1)
+                        .ldx_imm(0)
+                        .jsr_addr("engine__frame__play_n")
+                        .lda_addr("SEQUENCE_REMAINING_LO")
+                        .bne_addr(&borrow_label)
+                        .dec_addr("SEQUENCE_REMAINING_HI")
+                        .label(&borrow_label)
+                        .dec_addr("SEQUENCE_REMAINING_LO")
+                        .jmp_addr(&label);
+                    builder.label(&done_label);
+                    self.emit_wait_loaded(builder, abort_label);
                 }
                 SequenceStep::Recycle(_) => {}
                 SequenceStep::PlayFrames {
@@ -153,7 +186,7 @@ impl<'a> SequenceEmitter<'a> {
                     // Body primitives clobber X, so preserve the loop counter on
                     // the stack around the emitted body.
                     builder.txa().pha();
-                    self.emit_steps(body, builder)?;
+                    self.emit_steps(body, builder, abort_label)?;
                     builder.pla().tax().dex().bne_addr(&label);
                 }
                 SequenceStep::RepeatUntil { condition, body } => {
@@ -172,11 +205,12 @@ impl<'a> SequenceEmitter<'a> {
                         }
                     }
                     builder.beq_addr(&done_label);
-                    self.emit_steps(body, builder)?;
+                    self.emit_steps(body, builder, abort_label)?;
                     builder.jmp_addr(&label).label(&done_label);
                 }
                 SequenceStep::End => {
                     builder
+                        .label(abort_label)
                         .jsr_addr("engine__loader__deinit")
                         .jsr_addr("engine__deinit")
                         .rts();
@@ -186,7 +220,29 @@ impl<'a> SequenceEmitter<'a> {
         Ok(())
     }
 
-    fn emit_text_steps(&mut self, steps: &[SequenceStep], lines: &mut Vec<String>) -> Result<(), EmitError> {
+    fn emit_wait_loaded(&mut self, builder: &mut InstructionBuilder, abort_label: &str) {
+        let ok_label = self.unique_label("wait_ok");
+        builder
+            .jsr_addr("engine__loader__wait_loaded")
+            .bcc_addr(&ok_label)
+            .jmp_addr(abort_label)
+            .label(&ok_label);
+    }
+
+    fn emit_abort_block(&self, builder: &mut InstructionBuilder) {
+        builder
+            .label(ERROR_ABORT_LABEL)
+            .jsr_addr("engine__loader__deinit")
+            .jsr_addr("engine__deinit")
+            .rts();
+    }
+
+    fn emit_text_steps(
+        &mut self,
+        steps: &[SequenceStep],
+        lines: &mut Vec<String>,
+        abort_label: &str,
+    ) -> Result<(), EmitError> {
         for step in steps {
             match step {
                 SequenceStep::Init => {
@@ -199,26 +255,39 @@ impl<'a> SequenceEmitter<'a> {
                     lines.push("    jsr engine__loader__start".to_string());
                 }
                 SequenceStep::WaitLoaded => {
-                    lines.push("    jsr engine__loader__wait_loaded".to_string());
+                    self.emit_text_wait_loaded(lines, abort_label);
                 }
                 SequenceStep::StreamPart { next, previous, frames } => {
                     let label = self.unique_label("stream");
                     let done_label = format!("{label}_done");
                     lines.push(format!("    lda #{next}"));
                     lines.push("    jsr engine__loader__start".to_string());
+                    lines.push(format!("    lda #<{frames}"));
+                    lines.push("    sta SEQUENCE_REMAINING_LO".to_string());
+                    lines.push(format!("    lda #>{frames}"));
+                    lines.push("    sta SEQUENCE_REMAINING_HI".to_string());
+                    let borrow_label = format!("{label}_borrow");
                     lines.push(format!("{label}:"));
+                    lines.push("    lda SEQUENCE_REMAINING_LO".to_string());
+                    lines.push("    ora SEQUENCE_REMAINING_HI".to_string());
+                    lines.push(format!("    beq {done_label}"));
                     lines.push("    jsr engine__condition__load_complete".to_string());
                     lines.push(format!("    beq {done_label}"));
                     lines.push(format!("    lda #{previous}"));
                     lines.push("    ldx #$00".to_string());
                     lines.push("    ldy #$00".to_string());
                     lines.push("    jsr engine__resource__use".to_string());
-                    lines.push(format!("    lda #<{frames}"));
-                    lines.push(format!("    ldx #>{frames}"));
+                    lines.push("    lda #$01".to_string());
+                    lines.push("    ldx #$00".to_string());
                     lines.push("    jsr engine__frame__play_n".to_string());
+                    lines.push("    lda SEQUENCE_REMAINING_LO".to_string());
+                    lines.push(format!("    bne {borrow_label}"));
+                    lines.push("    dec SEQUENCE_REMAINING_HI".to_string());
+                    lines.push(format!("{borrow_label}:"));
+                    lines.push("    dec SEQUENCE_REMAINING_LO".to_string());
                     lines.push(format!("    jmp {label}"));
                     lines.push(format!("{done_label}:"));
-                    lines.push("    jsr engine__loader__wait_loaded".to_string());
+                    self.emit_text_wait_loaded(lines, abort_label);
                 }
                 SequenceStep::Recycle(resource) => {
                     lines.push(format!("    ; recycle {resource} (build-time slot release)"));
@@ -246,7 +315,7 @@ impl<'a> SequenceEmitter<'a> {
                     lines.push(format!("{label}:"));
                     lines.push("    txa".to_string());
                     lines.push("    pha".to_string());
-                    self.emit_text_steps(body, lines)?;
+                    self.emit_text_steps(body, lines, abort_label)?;
                     lines.push("    pla".to_string());
                     lines.push("    tax".to_string());
                     lines.push("    dex".to_string());
@@ -269,11 +338,12 @@ impl<'a> SequenceEmitter<'a> {
                         }
                     }
                     lines.push(format!("    beq {done_label}"));
-                    self.emit_text_steps(body, lines)?;
+                    self.emit_text_steps(body, lines, abort_label)?;
                     lines.push(format!("    jmp {label}"));
                     lines.push(format!("{done_label}:"));
                 }
                 SequenceStep::End => {
+                    lines.push(format!("{abort_label}:"));
                     lines.push("    jsr engine__loader__deinit".to_string());
                     lines.push("    jsr engine__deinit".to_string());
                     lines.push("    rts".to_string());
@@ -281,6 +351,21 @@ impl<'a> SequenceEmitter<'a> {
             }
         }
         Ok(())
+    }
+
+    fn emit_text_wait_loaded(&mut self, lines: &mut Vec<String>, abort_label: &str) {
+        let ok_label = self.unique_label("wait_ok");
+        lines.push("    jsr engine__loader__wait_loaded".to_string());
+        lines.push(format!("    bcc {ok_label}"));
+        lines.push(format!("    jmp {abort_label}"));
+        lines.push(format!("{ok_label}:"));
+    }
+
+    fn emit_text_abort_block(&self, lines: &mut Vec<String>) {
+        lines.push(format!("{ERROR_ABORT_LABEL}:"));
+        lines.push("    jsr engine__loader__deinit".to_string());
+        lines.push("    jsr engine__deinit".to_string());
+        lines.push("    rts".to_string());
     }
 
     fn unique_label(&mut self, prefix: &str) -> String {
@@ -372,7 +457,18 @@ fn validate_steps(steps: &[SequenceStep], active: &mut Option<ResourceId>, in_lo
                 }
                 validate_loop_body(body, active)?;
             }
-            SequenceStep::RepeatUntil { body, .. } => validate_loop_body(body, active)?,
+            SequenceStep::RepeatUntil { condition, body } => {
+                if *condition == Condition::LoadComplete
+                    && !body
+                        .iter()
+                        .any(|step| matches!(step, SequenceStep::PlayFrames { .. } | SequenceStep::WaitRefreshes(_)))
+                {
+                    return Err(EmitError::Validation(
+                        "LoadComplete loop body must play frames or wait refreshes".to_string(),
+                    ));
+                }
+                validate_loop_body(body, active)?;
+            }
             SequenceStep::End => {
                 if in_loop {
                     return Err(EmitError::Validation(

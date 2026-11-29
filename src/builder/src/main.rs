@@ -71,17 +71,6 @@ fn package_dev() -> Result<()> {
 
     disk.add_bytes(&intro.prg, Petscii::from_str("intro"), FileType::PRG)?;
 
-    disk.add_bytes(
-        &engine_application().unwrap(),
-        Petscii::from_str("engine"),
-        FileType::PRG,
-    )?;
-    disk.add_bytes(
-        &set_black_border_application(),
-        Petscii::from_str("set black border"),
-        FileType::PRG,
-    )?;
-
     Ok(())
 }
 

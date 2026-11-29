@@ -26,6 +26,8 @@ pub trait FramePlayBuilder {
 impl FramePlayBuilder for ApplicationBuilder {
     fn add_frame_play_addresses(&mut self) -> &mut Self {
         self.define_address("FRAME_PLAY_COUNT", 0x8A)
+            .define_address("SEQUENCE_REMAINING_LO", 0x3E37)
+            .define_address("SEQUENCE_REMAINING_HI", 0x3E38)
     }
 }
 
