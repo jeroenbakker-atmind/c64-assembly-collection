@@ -230,7 +230,8 @@ fn stream_part_emits_load_replay_loop_and_wait() {
     assert!(text.contains("    jsr engine__loader__start"));
     assert!(text.contains("seq_stream_0:"));
     assert!(text.contains("    jsr engine__condition__load_complete"));
-    assert!(text.contains("    beq seq_stream_0_done"));
+    assert!(text.contains("    bne seq_stream_0_not_complete"));
+    assert!(text.contains("    bne seq_stream_0_done"));
 
     // One use before the loop advances CURRENT_PTR; the second is the rewind
     // when the authored replay budget runs out before the load completes.
@@ -247,6 +248,20 @@ fn stream_part_emits_load_replay_loop_and_wait() {
     assert!(resource_uses[0] < condition_index);
     assert!(resource_uses[1] > exhausted_index);
     assert!(resource_uses[1] < play_index);
+
+    let latch_writes: Vec<usize> = text
+        .match_indices("    sta SEQUENCE_LOAD_DONE")
+        .map(|(index, _)| index)
+        .collect();
+    assert_eq!(latch_writes.len(), 2);
+    assert!(latch_writes[0] < loop_index);
+    assert!(latch_writes[1] > loop_index);
+    assert!(latch_writes[1] < exhausted_index);
+    let pass_boundary_index = text
+        .find("    lda SEQUENCE_LOAD_DONE\n    bne seq_stream_0_done")
+        .unwrap();
+    assert!(pass_boundary_index > latch_writes[1]);
+    assert!(pass_boundary_index < resource_uses[1]);
 
     assert_eq!(text.matches("    sta SEQUENCE_REMAINING_LO").count(), 2);
     assert_eq!(text.matches("    sta SEQUENCE_REMAINING_HI").count(), 2);

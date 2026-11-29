@@ -553,6 +553,11 @@ Blackboard RAM (kept out of KERNAL/BASIC zero page because those routines still 
 | `$3E32` | `LOADER_IEC_SETTLE` | Post-UNLISTEN/settle countdown before the next ATN. |
 | `$3E33` | `ENGINE_NMI_A` | Still defined for compatibility; the emitted handler does not use it. |
 | `$3E34` | `ENGINE_NMI_TIMER_B_PENDING` | Software handoff from owner NMI to Timer B NMI; the ICR flag is consumed by the handler itself. |
+| `$3E35/$3E36` | `LOADER_IEC_POSITION/SCRATCH` | Regular-loader cursor scratch. |
+| `$3E37/$3E38` | `SEQUENCE_REMAINING_LO/HI` | Remaining frames in the current `StreamPart` replay pass. |
+| `$3E39` | `REFRESH_LATE_FRAMES` | Observability counter for frames that exhaust the refresh budget. |
+| `$3E3A` | `REFRESH_STOLEN_REFRESHES` | Observability counter for refreshes serviced from the NMI path. |
+| `$3E3B` | `SEQUENCE_LOAD_DONE` | Latched load completion; switches only at the next replay pass boundary. |
 
 There is no `SEQUENCE_PTR`, no interpreter loop state, and no loop stack. In particular, `$87` is ordinary scratch; no `LOADER_WAIT_REQUIRED` latch exists at runtime.
 

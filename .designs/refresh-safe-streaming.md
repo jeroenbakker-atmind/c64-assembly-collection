@@ -55,24 +55,28 @@ The throughput default is also optimistic: `MasterPlannerConfig::throughput_byte
 
 ## 3. Proposed changes
 
-### 3.1 Check load completion once per displayed frame
+### 3.1 Check load completion once per displayed frame, switch at the pass boundary
 
-Change `SequenceStep::StreamPart` emission so the previous resource is played **one frame at a time**, with a fresh `engine__condition__load_complete` check before each frame.
+Change `SequenceStep::StreamPart` emission so the previous resource is played **one frame at a time**, with a fresh `engine__condition__load_complete` check before each frame. A completed load is latched in `SEQUENCE_LOAD_DONE`; the emitter only switches when the current replay pass reaches its end. This keeps the emitted loop a real repeat-until: the load can complete during the body, but the body is not truncated mid-animation.
 
 Sketch of emitted shape:
 
 ```text
 start next load
 point CURRENT_PTR at previous resource once
+load_done = 0
 remaining = frames
 loop:
   check load_complete
-  beq done
-  if remaining == 0:
-    point CURRENT_PTR at previous resource again
-    remaining = frames
-  play 1 frame of previous resource
-  decrement remaining
+  if complete: load_done = 1
+  if remaining != 0:
+    play 1 frame of previous resource
+    decrement remaining
+    jmp loop
+  if load_done:
+    done
+  point CURRENT_PTR at previous resource again
+  remaining = frames
   jmp loop
 done:
   wait_loaded
@@ -80,14 +84,15 @@ done:
 
 Implementation notes:
 
-- Preserve the public AST: `stream_part(next, previous, frames)` keeps the same arguments and validation meaning (`frames` is still the authored replay budget/lead time). Only the emitted assembly granularity changes.
+- Preserve the public AST: `stream_part(next, previous, frames)` keeps the same arguments and validation meaning (`frames` is still the authored replay budget/lead time). Only the emitted assembly granularity and switch boundary change.
 - Use a dedicated scratch counter (`SEQUENCE_REMAINING_LO/HI`) or a balanced stack counter so the 16-bit `frames` value survives `PlayFrames`; do not reuse `X`/`Y` because `engine__frame__play_n` clobbers them. Add the new address defines to the engine address module and cover them in the layout regression test (`src/c64-encoder/tests/scripted_runtime.rs`).
+- `SEQUENCE_LOAD_DONE` is reset at the start of every `StreamPart` and set when the condition check reports completion. A one-shot or already-terminal loader status cannot make a later stream exit before its first pass.
 - `engine__resource__use` runs once before the loop and again only when the replay budget is exhausted. Calling it inside every iteration would rewind `CURRENT_PTR` to frame 0 and freeze the image.
-- The budget is a rewind interval, not an exit condition. If the transfer outlasts `frames` displayed frames, wrap to the previous resource's first frame and keep playing until `load_complete` says the new resource is ready. Otherwise the intro halts on the last replay frame for the rest of a slow load.
+- The budget is a rewind interval and the minimum length of the final pass. If the load completes early, the rest of the current pass still plays; if the transfer outlasts `frames` displayed frames, wrap to the previous resource's first frame and keep playing until the next pass boundary with `load_done` set. The intro never halts on the last replay frame for the rest of a slow load.
 - Keep `engine__refresh__wait` inside each `engine__frame__play_n` call, so every replayed frame still gets its four-refresh budget.
-- Add a generator assertion that a `StreamPart` with `frames > 1` contains at least `frames` `load_complete` checks (or, if unrolled by a counter, one check per loop iteration), and a CPU test where the stub loader remains BUSY for N frames then completes: expect N replay frames before switching, not one large block. Add a second CPU test where the loader stays BUSY past the budget: expect the old animation to wrap instead of stopping.
+- Add a generator assertion that a `StreamPart` with `frames > 1` contains one `load_complete` check per loop iteration, a CPU test where the stub loader completes in the middle of an N-frame pass and expects all N frames before switching, and a second CPU test where completion arrives after the budget and expects the old animation to wrap before switching.
 
-This removes the "load finished but we keep showing stale frames" window and bounds the post-completion stall to at most one frame plus the existing `wait_loaded` check. It also removes the opposite failure where a slow load leaves the viewer staring at the old part's final frame.
+This removes the "load finished but we keep showing stale frames" window without skipping frames of the previous animation. The post-completion switch can wait until the end of the current pass, but that wait is bounded by the authored `frames` budget rather than an arbitrary whole-part replay.
 
 ### 3.2 Make refresh starvation observable
 
@@ -96,7 +101,7 @@ Two runtime counters are initialized by `engine__init` and readable by VICE/test
 - `REFRESH_LATE_FRAMES` (`$3E39`): incremented at the top of `engine__refresh__wait` when `engine__refresh__remaining` is already 0. This counts frames whose decode consumed the whole four-refresh budget, which is exactly the case where loader NMI overhead lowered effective fps.
 - `REFRESH_STOLEN_REFRESHES` (`$3E3A`): incremented on the cooperative NMI path at `irq.rs:63-72` when a pending VIC raster latch is serviced there. A nonzero value means the maskable raster IRQ was postponed by loader NMIs.
 
-`SEQUENCE_REMAINING_LO/HI` (`$3E37/$3E38`) hold the 16-bit replay budget used by the per-frame `StreamPart` loop.
+`SEQUENCE_REMAINING_LO/HI` (`$3E37/$3E38`) hold the 16-bit replay budget used by the per-frame `StreamPart` loop. `SEQUENCE_LOAD_DONE` (`$3E3B`) latches completion so the switch happens only at a pass boundary.
 
 Do **not** add debt/catch-up logic: it would make frame times uneven and conflict with the agreed saturating countdown design. These counters are for observability and build/test thresholds only.
 
@@ -130,8 +135,9 @@ In `SequenceEmitter::validate` (`emit.rs:293-404`):
 
 1. `cargo test --workspace` plus generator assertions for the new `StreamPart` shape and error/abort paths.
 2. CPU-level runtime tests with the stub loader:
-   - loader BUSY for N frames: previous resource advances one frame per check, then switches;
-   - loader completes immediately: no extra replay frame beyond the current one;
+   - loader BUSY for N frames: previous resource advances one frame per check and wraps at the budget;
+   - loader completes in the middle of an N-frame pass: all N frames of that pass still play before the switch;
+   - loader completes at a pass boundary: the switch happens without another replay pass;
    - loader ERROR: abort path runs, no frame is played from the failed resource;
    - `engine__refresh__late_frames` and `stolen_refreshes` counters behave as specified.
 3. `cargo run --quiet --bin builder` output contains the timing table with a `Boot` row and non-placeholder margins for streamed parts.

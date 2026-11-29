@@ -28,6 +28,7 @@ impl FramePlayBuilder for ApplicationBuilder {
         self.define_address("FRAME_PLAY_COUNT", 0x8A)
             .define_address("SEQUENCE_REMAINING_LO", 0x3E37)
             .define_address("SEQUENCE_REMAINING_HI", 0x3E38)
+            .define_address("SEQUENCE_LOAD_DONE", 0x3E3B)
     }
 }
 

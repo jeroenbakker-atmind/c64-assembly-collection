@@ -40,6 +40,7 @@ const LOADER_IEC_TENS: u16 = 0x3E2A;
 const LOADER_IEC_MODULUS: u16 = 0x3E2C;
 const LOADER_IEC_POSITION: u16 = 0x3E35;
 const ENGINE_NMI_TIMER_B_PENDING: u16 = 0x3E34;
+const SEQUENCE_LOAD_DONE: u16 = 0x3E3B;
 const NMI_FRAME_A: u8 = 0xC3;
 const NMI_FRAME_X: u8 = 0xA7;
 const NMI_FRAME_Y: u8 = 0x5E;
@@ -295,7 +296,7 @@ fn loader_completes_after_frames_have_played() -> AssemblerResult<()> {
 }
 
 #[test]
-fn stream_part_replay_advances_the_frame_pointer() -> AssemblerResult<()> {
+fn stream_part_finishes_the_current_pass_after_load_completes() -> AssemblerResult<()> {
     let mut planner = MasterPlanner::with_defaults().unwrap();
     planner.add_frame_resource("p0", 1, 1, 40, vec![0xAA; 4096]).unwrap();
     planner.add_frame_resource("p1", 1, 41, 80, vec![0xBB; 2048]).unwrap();
@@ -360,18 +361,21 @@ fn stream_part_replay_advances_the_frame_pointer() -> AssemblerResult<()> {
     application.validate()?;
     let mut cpu = run_program(application)?;
 
-    assert_eq!(cpu.memory.get_byte(STUB_COUNTER), 2);
-    assert_eq!(cpu.memory.get_byte(STUB_COUNTER + 1), 3);
-    assert_eq!(cpu.memory.get_byte(0xFE), (RESOURCE_DEST_0 + 2) as u8);
+    // The stub reports completion on check 3 of a 10-frame pass. The loop must
+    // latch that result but still display all 10 frames before switching.
+    assert_eq!(cpu.memory.get_byte(STUB_COUNTER), 10);
+    assert_eq!(cpu.memory.get_byte(STUB_COUNTER + 1), 11);
+    assert_eq!(cpu.memory.get_byte(SEQUENCE_LOAD_DONE), 1);
+    assert_eq!(cpu.memory.get_byte(0xFE), (RESOURCE_DEST_0 + 10) as u8);
     assert_eq!(cpu.memory.get_byte(0xFF), (RESOURCE_DEST_0 >> 8) as u8);
     Ok(())
 }
 
 #[test]
 fn stream_part_rewinds_when_the_replay_budget_is_exhausted() -> AssemblerResult<()> {
-    // The loader stays BUSY for five frame-boundary checks. A two-frame replay
-    // budget must wrap once so the old animation keeps moving instead of
-    // freezing on its last frame while the disk read finishes.
+    // The stub reports completion on check 5 of a two-frame replay budget. The
+    // first pass must wrap so the old animation keeps moving, then the latched
+    // completion ends the stream at the next pass boundary.
     let mut planner = MasterPlanner::with_defaults().unwrap();
     planner.add_frame_resource("p0", 1, 1, 40, vec![0xAA; 4096]).unwrap();
     planner.add_frame_resource("p1", 1, 41, 80, vec![0xBB; 2048]).unwrap();
@@ -438,6 +442,7 @@ fn stream_part_rewinds_when_the_replay_budget_is_exhausted() -> AssemblerResult<
 
     assert_eq!(cpu.memory.get_byte(STUB_COUNTER), 4);
     assert_eq!(cpu.memory.get_byte(STUB_COUNTER + 1), 5);
+    assert_eq!(cpu.memory.get_byte(SEQUENCE_LOAD_DONE), 1);
     assert_eq!(cpu.memory.get_byte(0xFE), (RESOURCE_DEST_0 + 2) as u8);
     assert_eq!(cpu.memory.get_byte(0xFF), (RESOURCE_DEST_0 >> 8) as u8);
     Ok(())
