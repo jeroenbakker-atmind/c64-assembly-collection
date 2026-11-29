@@ -63,10 +63,16 @@ Sketch of emitted shape:
 
 ```text
 start next load
+point CURRENT_PTR at previous resource once
+remaining = frames
 loop:
   check load_complete
   beq done
+  if remaining == 0:
+    point CURRENT_PTR at previous resource again
+    remaining = frames
   play 1 frame of previous resource
+  decrement remaining
   jmp loop
 done:
   wait_loaded
@@ -76,10 +82,12 @@ Implementation notes:
 
 - Preserve the public AST: `stream_part(next, previous, frames)` keeps the same arguments and validation meaning (`frames` is still the authored replay budget/lead time). Only the emitted assembly granularity changes.
 - Use a dedicated scratch counter (`SEQUENCE_REMAINING_LO/HI`) or a balanced stack counter so the 16-bit `frames` value survives `PlayFrames`; do not reuse `X`/`Y` because `engine__frame__play_n` clobbers them. Add the new address defines to the engine address module and cover them in the layout regression test (`src/c64-encoder/tests/scripted_runtime.rs`).
+- `engine__resource__use` runs once before the loop and again only when the replay budget is exhausted. Calling it inside every iteration would rewind `CURRENT_PTR` to frame 0 and freeze the image.
+- The budget is a rewind interval, not an exit condition. If the transfer outlasts `frames` displayed frames, wrap to the previous resource's first frame and keep playing until `load_complete` says the new resource is ready. Otherwise the intro halts on the last replay frame for the rest of a slow load.
 - Keep `engine__refresh__wait` inside each `engine__frame__play_n` call, so every replayed frame still gets its four-refresh budget.
-- Add a generator assertion that a `StreamPart` with `frames > 1` contains at least `frames` `load_complete` checks (or, if unrolled by a counter, one check per loop iteration), and a CPU test where the stub loader remains BUSY for N frames then completes: expect N replay frames before switching, not one large block.
+- Add a generator assertion that a `StreamPart` with `frames > 1` contains at least `frames` `load_complete` checks (or, if unrolled by a counter, one check per loop iteration), and a CPU test where the stub loader remains BUSY for N frames then completes: expect N replay frames before switching, not one large block. Add a second CPU test where the loader stays BUSY past the budget: expect the old animation to wrap instead of stopping.
 
-This removes the "load finished but we keep showing stale frames" window and bounds the post-completion stall to at most one frame plus the existing `wait_loaded` check.
+This removes the "load finished but we keep showing stale frames" window and bounds the post-completion stall to at most one frame plus the existing `wait_loaded` check. It also removes the opposite failure where a slow load leaves the viewer staring at the old part's final frame.
 
 ### 3.2 Make refresh starvation observable
 

@@ -128,10 +128,12 @@ impl<'a> SequenceEmitter<'a> {
                 SequenceStep::StreamPart { next, previous, frames } => {
                     let label = self.unique_label("stream");
                     let done_label = format!("{label}_done");
+                    let play_label = format!("{label}_play");
+                    let borrow_label = format!("{label}_borrow");
                     builder.lda_imm(*next).jsr_addr("engine__loader__start");
                     // Point CURRENT_PTR at the replayed resource once, then let
-                    // each PlayFrames(1) advance it. Repeating resource__use
-                    // inside the loop would rewind to frame 0 every time.
+                    // each PlayFrames(1) advance it. Repeating resource__use on
+                    // every frame would rewind to frame 0 and freeze the image.
                     builder
                         .lda_imm(*previous)
                         .ldx_imm(0)
@@ -142,16 +144,29 @@ impl<'a> SequenceEmitter<'a> {
                         .sta_addr("SEQUENCE_REMAINING_LO")
                         .lda_imm((*frames >> 8) as u8)
                         .sta_addr("SEQUENCE_REMAINING_HI");
-                    let borrow_label = format!("{label}_borrow");
                     builder.label(&label);
+                    // Load completion is checked at every frame boundary, so the
+                    // new part starts at the next frame instead of after a whole
+                    // pass of the old one.
+                    builder.jsr_addr("engine__condition__load_complete");
+                    builder.beq_addr(&done_label);
+                    // When the authored replay budget is exhausted before the
+                    // load finishes, rewind once and keep the old animation
+                    // moving. The budget only controls how often we rewind.
                     builder
                         .lda_addr("SEQUENCE_REMAINING_LO")
                         .ora_addr("SEQUENCE_REMAINING_HI")
-                        .beq_addr(&done_label);
-                    builder.jsr_addr("engine__condition__load_complete");
-                    builder.beq_addr(&done_label);
-                    // Replay one frame at a time so load completion is observed
-                    // at the next frame boundary instead of after a whole part.
+                        .bne_addr(&play_label);
+                    builder
+                        .lda_imm(*previous)
+                        .ldx_imm(0)
+                        .ldy_imm(0)
+                        .jsr_addr("engine__resource__use")
+                        .lda_imm(*frames as u8)
+                        .sta_addr("SEQUENCE_REMAINING_LO")
+                        .lda_imm((*frames >> 8) as u8)
+                        .sta_addr("SEQUENCE_REMAINING_HI");
+                    builder.label(&play_label);
                     builder
                         .lda_imm(1)
                         .ldx_imm(0)
@@ -264,11 +279,13 @@ impl<'a> SequenceEmitter<'a> {
                 SequenceStep::StreamPart { next, previous, frames } => {
                     let label = self.unique_label("stream");
                     let done_label = format!("{label}_done");
+                    let play_label = format!("{label}_play");
+                    let borrow_label = format!("{label}_borrow");
                     lines.push(format!("    lda #{next}"));
                     lines.push("    jsr engine__loader__start".to_string());
                     // Point CURRENT_PTR at the replayed resource once, then let
-                    // each PlayFrames(1) advance it. Repeating resource__use
-                    // inside the loop would rewind to frame 0 every time.
+                    // each PlayFrames(1) advance it. Repeating resource__use on
+                    // every frame would rewind to frame 0 and freeze the image.
                     lines.push(format!("    lda #{previous}"));
                     lines.push("    ldx #$00".to_string());
                     lines.push("    ldy #$00".to_string());
@@ -277,13 +294,27 @@ impl<'a> SequenceEmitter<'a> {
                     lines.push("    sta SEQUENCE_REMAINING_LO".to_string());
                     lines.push(format!("    lda #>{frames}"));
                     lines.push("    sta SEQUENCE_REMAINING_HI".to_string());
-                    let borrow_label = format!("{label}_borrow");
                     lines.push(format!("{label}:"));
-                    lines.push("    lda SEQUENCE_REMAINING_LO".to_string());
-                    lines.push("    ora SEQUENCE_REMAINING_HI".to_string());
-                    lines.push(format!("    beq {done_label}"));
+                    // Load completion is checked at every frame boundary, so the
+                    // new part starts at the next frame instead of after a whole
+                    // pass of the old one.
                     lines.push("    jsr engine__condition__load_complete".to_string());
                     lines.push(format!("    beq {done_label}"));
+                    // When the authored replay budget is exhausted before the
+                    // load finishes, rewind once and keep the old animation
+                    // moving. The budget only controls how often we rewind.
+                    lines.push("    lda SEQUENCE_REMAINING_LO".to_string());
+                    lines.push("    ora SEQUENCE_REMAINING_HI".to_string());
+                    lines.push(format!("    bne {play_label}"));
+                    lines.push(format!("    lda #{previous}"));
+                    lines.push("    ldx #$00".to_string());
+                    lines.push("    ldy #$00".to_string());
+                    lines.push("    jsr engine__resource__use".to_string());
+                    lines.push(format!("    lda #<{frames}"));
+                    lines.push("    sta SEQUENCE_REMAINING_LO".to_string());
+                    lines.push(format!("    lda #>{frames}"));
+                    lines.push("    sta SEQUENCE_REMAINING_HI".to_string());
+                    lines.push(format!("{play_label}:"));
                     lines.push("    lda #$01".to_string());
                     lines.push("    ldx #$00".to_string());
                     lines.push("    jsr engine__frame__play_n".to_string());

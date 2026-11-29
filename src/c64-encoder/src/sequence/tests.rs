@@ -231,14 +231,25 @@ fn stream_part_emits_load_replay_loop_and_wait() {
     assert!(text.contains("seq_stream_0:"));
     assert!(text.contains("    jsr engine__condition__load_complete"));
     assert!(text.contains("    beq seq_stream_0_done"));
-    assert_eq!(text.matches("    jsr engine__resource__use").count(), 1);
-    let resource_use_index = text.find("    jsr engine__resource__use").unwrap();
+
+    // One use before the loop advances CURRENT_PTR; the second is the rewind
+    // when the authored replay budget runs out before the load completes.
+    let resource_uses: Vec<usize> = text
+        .match_indices("    jsr engine__resource__use")
+        .map(|(index, _)| index)
+        .collect();
+    assert_eq!(resource_uses.len(), 2);
     let loop_index = text.find("seq_stream_0:").unwrap();
     let condition_index = text.find("    jsr engine__condition__load_complete").unwrap();
-    assert!(resource_use_index < loop_index);
-    assert!(resource_use_index < condition_index);
-    assert!(text.contains("    sta SEQUENCE_REMAINING_LO"));
-    assert!(text.contains("    sta SEQUENCE_REMAINING_HI"));
+    let exhausted_index = text.find("    bne seq_stream_0_play").unwrap();
+    let play_index = text.find("seq_stream_0_play:").unwrap();
+    assert!(resource_uses[0] < loop_index);
+    assert!(resource_uses[0] < condition_index);
+    assert!(resource_uses[1] > exhausted_index);
+    assert!(resource_uses[1] < play_index);
+
+    assert_eq!(text.matches("    sta SEQUENCE_REMAINING_LO").count(), 2);
+    assert_eq!(text.matches("    sta SEQUENCE_REMAINING_HI").count(), 2);
     assert!(text.contains(
         "    jsr engine__frame__play_n\n    lda SEQUENCE_REMAINING_LO\n    bne seq_stream_0_borrow\n    dec SEQUENCE_REMAINING_HI\nseq_stream_0_borrow:\n    dec SEQUENCE_REMAINING_LO\n    jmp seq_stream_0"
     ));
@@ -257,6 +268,7 @@ fn stream_part_emits_load_replay_loop_and_wait() {
             "engine__loader__start",
             "engine__resource__use",
             "engine__condition__load_complete",
+            "engine__resource__use",
             "engine__frame__play_n",
             "engine__loader__wait_loaded",
             "engine__loader__deinit",
