@@ -10,7 +10,7 @@ use crate::{
 
 pub type Commands = Vec<Command>;
 
-#[derive(Default, Clone)]
+#[derive(Debug, Default, Clone)]
 pub struct FrameBuilder {
     pub commands: Commands,
 }

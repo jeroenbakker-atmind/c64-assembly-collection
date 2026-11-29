@@ -872,6 +872,7 @@ The sequence authoring model is a build-time AST only:
 pub enum Condition {
     MusicBefore(u8),
     DiskTurned,
+    LoadComplete,
 }
 
 #[derive(Debug, Clone)]
@@ -879,6 +880,8 @@ pub enum SequenceStep {
     Init,
     Load(ResourceId),
     WaitLoaded,
+    StreamPart { next: ResourceId, previous: ResourceId, frames: u16 },
+    Recycle(ResourceId),
     PlayFrames { resource: ResourceId, offset: u16, count: u16 },
     WaitRefreshes(u8),
     RepeatCount { count: u16, body: Vec<SequenceStep> },
@@ -901,13 +904,13 @@ impl<'a> SequenceEmitter<'a> {
     pub fn new(plan: &'a ResourcePlan) -> Self { /* ... */ }
 
     /// Emits the 6502 assembler instructions included in the PRG.
-    pub fn emit(&mut self, sequence: &Sequence) -> AssemblerResult<Instructions> { /* ... */ }
+    pub fn emit(&mut self, sequence: &Sequence) -> Result<Instructions, EmitError> { /* ... */ }
 
     /// Optional debug/diff output; equivalent to `emit()`, not executed at runtime.
-    pub fn emit_asm_text(&mut self, sequence: &Sequence) -> AssemblerResult<String> { /* ... */ }
+    pub fn emit_asm_text(&mut self, sequence: &Sequence) -> Result<String, EmitError> { /* ... */ }
 
     /// Rejects unbalanced load/wait pairs and invalid play sources before emission.
-    pub fn validate(sequence: &Sequence) -> AssemblerResult<()> { /* ... */ }
+    pub fn validate(sequence: &Sequence) -> Result<(), EmitError> { /* ... */ }
 }
 ```
 
@@ -919,14 +922,15 @@ impl<'a> SequenceEmitter<'a> {
 pub struct MasterPlannerConfig {
     pub frame_region: ResourceRegion,
         // default { base: 0x4000, max_bytes: 0x6000, bank_out: false }
-    pub slot_size: usize,          // default 4096
-    pub slot_count: usize,         // default 6
+    pub slot_count: u8,            // default 6
+    pub slot_size: u16,            // default 4096
     pub music_region: ResourceRegion,
         // default { base: 0xA000, max_bytes: 0x2000, bank_out: true }
     pub condition_status_base: u16,// default 0x3E00
     pub interleave: u8,            // default 7
     pub usable_sector_zero: bool,  // default false
-    pub throughput_bps: u32,       // default 4096 (streaming.md "realistic target")
+    pub throughput_bytes_per_second: u32, // default 4096 (streaming.md "realistic target")
+    pub sector_fixed_overhead_ms: u16,     // default 8
     pub refreshes_per_frame: u8,   // default 4
     pub safety_margin_frames: u8,  // default 2
 }
@@ -946,41 +950,36 @@ Algorithm:
 
 All allocation is deterministic: same encoded resources + same config ⇒ same tracks, sectors, and destinations. A unit test hashes the plan output to catch accidental drift. A separate test changes an encoded size but keeps resource names/order and asserts the sequence constants’ names are unchanged while values and the resource table change.
 
-### 8.4 Integration with `intro.rs`
+### 8.4 High-level `c64_encoder::intro` façade
 
-`intro_application()` becomes roughly:
+Intro authors normally use the façade. The lower-level `c64_encoder::sequence` types remain available as an advanced escape hatch, but an intro file only encodes acts, declares resources, scripts playback, and writes the disk:
 
 ```rust
-pub fn intro_application() -> AssemblerResult<Vec<u8>> {
-    Ok(build_intro()?.prg)
-}
+use c64_encoder::intro::{Intro, IntroError};
+use cube_encoder::encode_act_demo;
+use std::path::Path;
 
-fn build_intro_from_demos(act1: &DemoBuilder, act2: &DemoBuilder) -> AssemblerResult<IntroBuild> {
-    let plan = build_plan(act1, act2);
-    let sequence = build_sequence(&plan);
-    let sequence_instructions = SequenceEmitter::new(&plan).emit(&sequence)?;
+fn build_dev_disk() -> Result<(), IntroError> {
+    let act1 = encode_act_demo(1, 100);
+    let act2 = encode_act_demo(2, 100);
 
-    let mut builder = ApplicationBuilder::default();
-    builder.name("Intro").include_vic2_defines();
-    for (name, value) in plan.constants.iter() {
-        builder.define_address(name, *value);
-    }
-
-    let application = builder
-        .module(main_module_that_jsrs("intro_main"))
-        .module(ModuleBuilder::default().name("intro_sequence").instructions(sequence_instructions).build())
-        .module(resource_table_module(&plan))
-        .module(legacy_stream_placeholder_module())
-        .add_engine()
-        .build()?;
-
-    application.validate()?;
-    let prg = ProgramGenerator::default().generate(application)?;
-    Ok(IntroBuild { prg, plan })
+    Intro::new("intro_main")
+        .drive_ready_refreshes(20)
+        .demo("act1", &act1.demo)
+        .demo("act2", &act2.demo)
+        .script(|resources, script| {
+            let parts = resources.parts(&["act1", "act2"])?;
+            Ok(script.stream_parts(&parts))
+        })?
+        .write_disk(Path::new("development.D64"), "development", b"FYR", "intro")
 }
 ```
 
-`add_engine()` installs the bank, reset, IRQ, loader, resource-lookup, and condition modules together, so every application using it must provide a `resource_table` label. Legacy monolithic-stream applications use `dummy_resource_table_module()` until they are migrated; the intro uses the generated multi-entry table. The intro also provides a two-byte `engine_data` placeholder because `add_engine()` still installs the legacy `engine__stream__init` routine; the scripted sequence never calls it.
+The façade hides `MasterPlanner`, numeric `ResourceId`s, slot allocation, `Init`/`End`, `SequenceEmitter`, application assembly, validation, timing annotation, and the raw-before-DOS mastering order. `Part`/`Blob` are opaque handles; a `Part` carries its hidden frame count, so scripts do not call `plan.frames(name)`. `stream_parts(&parts)` lowers to the same `Load`/`WaitLoaded`/`StreamPart`/`Recycle`/`PlayFrames` steps as the former builder-private helper.
+
+`IntroBuild::prg()`, `report_markdown()`, and `plan_hash()` expose the generated artifacts. `write_disk()` reserves every mastered raw sector in the BAM before adding the intro PRG and any explicit `extra_prg(...)` DOS files.
+
+`add_engine()` installs the bank, reset, IRQ, loader, resource-lookup, and condition modules together, so the façade supplies a `resource_table` label. It also supplies a two-byte `engine_data` placeholder because `add_engine()` still installs the legacy `engine__stream__init` routine; the scripted sequence never calls it.
 
 The emitted sequence module contains the ordinary 6502 control flow from §4.2. It calls JSR primitives and uses generated defines; there is no embedded frame-data literal and no bytecode script.
 

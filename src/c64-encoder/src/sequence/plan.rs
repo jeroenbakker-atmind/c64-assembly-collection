@@ -570,10 +570,9 @@ impl ResourcePlan {
         result
     }
 
-    pub fn mastered_ranges(&self) -> Vec<MasteredRange> {
-        let locations = self
-            .all_locations()
-            .expect("a built plan always has a valid sector cursor");
+    /// Fallible form of [`Self::mastered_ranges`] for callers that must not panic.
+    pub fn mastered_ranges_checked(&self) -> Result<Vec<MasteredRange>, PlanError> {
+        let locations = self.all_locations()?;
         let mut result = Vec::with_capacity(self.ranges.len());
         let mut offset = 0usize;
         for range in &self.ranges {
@@ -587,7 +586,13 @@ impl ResourcePlan {
             });
             offset += count;
         }
-        result
+        Ok(result)
+    }
+
+    /// Convenience wrapper for callers that already know the plan is valid.
+    pub fn mastered_ranges(&self) -> Vec<MasteredRange> {
+        self.mastered_ranges_checked()
+            .expect("a built plan always has a valid sector cursor")
     }
 
     /// Replays the planner's sector cursor so mastering, tests, and diagnostics

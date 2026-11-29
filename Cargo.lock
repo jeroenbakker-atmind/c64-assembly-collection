@@ -115,6 +115,7 @@ dependencies = [
  "c64-assembler",
  "c64-assembler-macro",
  "c64-colors",
+ "cbm",
  "mos6502",
 ]
 

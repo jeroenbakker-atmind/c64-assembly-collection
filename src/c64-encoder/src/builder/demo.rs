@@ -3,7 +3,7 @@ use crate::encoder::Encoder;
 
 use super::frame::FrameBuilder;
 
-#[derive(Default)]
+#[derive(Debug, Default, Clone)]
 pub struct DemoBuilder {
     pub frames: Vec<FrameBuilder>,
 }
