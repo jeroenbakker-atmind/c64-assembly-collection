@@ -1,6 +1,6 @@
 use std::path::Path;
 
-use c64_encoder::intro::{Intro, IntroError};
+use c64_encoder::intro::{Condition, Intro, IntroError};
 use cube_encoder::encode_act_demo;
 
 fn build_dev_disk() -> Result<(), IntroError> {
@@ -9,11 +9,23 @@ fn build_dev_disk() -> Result<(), IntroError> {
 
     Intro::new("intro_main")
         .drive_ready_refreshes(20)
-        .demo("act1", &act1.demo)
-        .demo("act2", &act2.demo)
+        .resource("act1", &act1.demo)
+        .resource("act2", &act2.demo)
         .script(|resources, script| {
-            let parts = resources.parts(&["act1", "act2"])?;
-            Ok(script.stream_parts(&parts))
+            let act1 = resources.resource("act1")?;
+            let act2 = resources.resource("act2")?;
+
+            script.load(act1);
+            script.wait_loaded();
+
+            // The next act loads while the previous one replays. The loop always
+            // finishes a whole pass before it checks the load result.
+            script.load(act2);
+            script.repeat_until(Condition::LoadComplete, |body| {
+                body.play(act1);
+            });
+            script.play(act2);
+            Ok(())
         })?
         .write_disk(Path::new("development.D64"), "development", b"FYR", "intro")
 }

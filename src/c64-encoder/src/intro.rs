@@ -1,8 +1,8 @@
 //! High-level façade for building a scripted intro.
 //!
-//! Authors provide encoded acts, optional raw resources, and a short script.
-//! The façade owns planner defaults, slot allocation, emission, application
-//! assembly, validation, timing reports, and disk mastering order.
+//! Authors register whole resources and write ordinary control flow. The
+//! façade owns planner defaults, contiguous frame-slot allocation, emission,
+//! application assembly, validation, timing reports, and disk mastering order.
 
 use std::{collections::BTreeMap, error, fmt, io, path::Path};
 
@@ -45,7 +45,6 @@ pub enum IntroError {
     Assembler(AssemblerError),
     Io(io::Error),
     UnknownResource(String),
-    MissingPart(String),
     InvalidScript(String),
     ProgramTooLarge { end: u16, limit: u16 },
 }
@@ -58,7 +57,6 @@ impl fmt::Display for IntroError {
             IntroError::Assembler(error) => write!(f, "assembler error: {error:?}"),
             IntroError::Io(error) => write!(f, "disk error: {error}"),
             IntroError::UnknownResource(name) => write!(f, "unknown resource {name}"),
-            IntroError::MissingPart(name) => write!(f, "no frame part or group named {name}"),
             IntroError::InvalidScript(message) => write!(f, "invalid intro script: {message}"),
             IntroError::ProgramTooLarge { end, limit } => {
                 write!(f, "intro program ends at ${end:04X}; limit is ${limit:04X}")
@@ -106,28 +104,29 @@ mod private {
     pub trait Sealed {}
 }
 
-/// Opaque resource handles accepted by [`IntroScript::load`].
+/// Opaque handle accepted by [`IntroScript::load`].
 pub trait Handle: private::Sealed {
     #[doc(hidden)]
     fn resource_id(&self) -> ResourceId;
 }
 
-/// A frame resource plus its hidden frame count and numeric resource id.
+/// One registered frame resource. It may use several consecutive 4 KiB slots,
+/// but it is still one load and one entry in the runtime resource table.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Part {
+pub struct FrameResource {
     id: ResourceId,
     frames: u16,
 }
 
-impl Part {
+impl FrameResource {
     pub fn frames(&self) -> u16 {
         self.frames
     }
 }
 
-impl private::Sealed for Part {}
+impl private::Sealed for FrameResource {}
 
-impl Handle for Part {
+impl Handle for FrameResource {
     fn resource_id(&self) -> ResourceId {
         self.id
     }
@@ -150,50 +149,25 @@ impl Handle for Blob {
 /// Name-to-handle lookups available inside an intro script.
 #[derive(Debug, Clone, Default)]
 pub struct IntroResources {
-    parts_by_name: BTreeMap<String, Part>,
-    part_groups: BTreeMap<String, Vec<Part>>,
-    blobs_by_name: BTreeMap<String, Blob>,
+    frame_resources: BTreeMap<String, FrameResource>,
+    blobs: BTreeMap<String, Blob>,
 }
 
 impl IntroResources {
-    /// Look up one explicitly named frame part.
-    pub fn part(&self, name: &str) -> Result<Part, IntroError> {
-        if let Some(part) = self.parts_by_name.get(name) {
-            return Ok(*part);
-        }
-        if let Some(parts) = self.part_groups.get(name) {
-            if let [part] = parts.as_slice() {
-                return Ok(*part);
-            }
-            return Err(IntroError::UnknownResource(format!(
-                "{name} is a group of {} parts; use parts()",
-                parts.len()
-            )));
-        }
-        Err(IntroError::UnknownResource(name.to_string()))
-    }
-
-    /// Look up one explicitly named blob.
-    pub fn blob(&self, name: &str) -> Result<Blob, IntroError> {
-        self.blobs_by_name
+    /// Look up one registered frame resource by its registration name.
+    pub fn resource(&self, name: &str) -> Result<FrameResource, IntroError> {
+        self.frame_resources
             .get(name)
             .copied()
             .ok_or_else(|| IntroError::UnknownResource(name.to_string()))
     }
 
-    /// Expand demo names, in registration order, into their frame parts.
-    pub fn parts(&self, demo_names: &[&str]) -> Result<Vec<Part>, IntroError> {
-        let mut parts = Vec::new();
-        for name in demo_names {
-            if let Some(part) = self.parts_by_name.get(*name) {
-                parts.push(*part);
-            } else if let Some(group) = self.part_groups.get(*name) {
-                parts.extend_from_slice(group);
-            } else {
-                return Err(IntroError::MissingPart((*name).to_string()));
-            }
-        }
-        Ok(parts)
+    /// Look up one registered blob by its registration name.
+    pub fn blob(&self, name: &str) -> Result<Blob, IntroError> {
+        self.blobs
+            .get(name)
+            .copied()
+            .ok_or_else(|| IntroError::UnknownResource(name.to_string()))
     }
 }
 
@@ -203,21 +177,22 @@ impl IntroResources {
 pub struct IntroScript {
     sequence: Sequence,
     error: Option<String>,
+    nested: bool,
 }
 
 impl IntroScript {
-    fn raw(name: impl Into<String>) -> Self {
+    fn raw(name: impl Into<String>, nested: bool) -> Self {
         Self {
             sequence: Sequence::new(name),
             error: None,
+            nested,
         }
     }
 
-    fn fail(mut self, message: impl Into<String>) -> Self {
+    fn fail(&mut self, message: impl Into<String>) {
         if self.error.is_none() {
             self.error = Some(message.into());
         }
-        self
     }
 
     fn propagate_body_error(&mut self, body: &IntroScript) {
@@ -226,95 +201,90 @@ impl IntroScript {
         }
     }
 
-    pub fn wait_refreshes(mut self, refreshes: u8) -> Self {
+    pub fn wait_refreshes(&mut self, refreshes: u8) -> &mut Self {
         if refreshes == 0 {
-            return self.fail("WaitRefreshes count must be non-zero");
+            self.fail("WaitRefreshes count must be non-zero");
+            return self;
         }
-        self.sequence = self.sequence.wait_refreshes(refreshes);
+        self.sequence = self.sequence.clone().wait_refreshes(refreshes);
         self
     }
 
-    pub fn load<H: Handle>(mut self, resource: H) -> Self {
-        self.sequence = self.sequence.load(resource.resource_id());
+    pub fn load<H: Handle>(&mut self, resource: H) -> &mut Self {
+        if self.nested {
+            self.fail("load is only allowed at the top level of a script");
+            return self;
+        }
+        self.sequence = self.sequence.clone().load(resource.resource_id());
         self
     }
 
-    pub fn wait_loaded(mut self) -> Self {
-        self.sequence = self.sequence.wait_loaded();
+    pub fn wait_loaded(&mut self) -> &mut Self {
+        if self.nested {
+            self.fail("wait_loaded is only allowed at the top level of a script");
+            return self;
+        }
+        self.sequence = self.sequence.clone().wait_loaded();
         self
     }
 
-    /// Play the whole part.
-    pub fn play(self, part: Part) -> Self {
-        self.play_range(part, 0, part.frames)
+    /// Play the whole registered resource.
+    pub fn play(&mut self, resource: FrameResource) -> &mut Self {
+        self.play_range(resource, 0, resource.frames)
     }
 
-    pub fn play_range(mut self, part: Part, offset: u16, count: u16) -> Self {
+    pub fn play_range(&mut self, resource: FrameResource, offset: u16, count: u16) -> &mut Self {
         if count == 0 {
-            return self.fail("play count must be non-zero");
+            self.fail("play count must be non-zero");
+            return self;
         }
-        if offset.checked_add(count).is_none_or(|end| end > part.frames) {
-            return self.fail(format!(
-                "play range {}..{} exceeds part frame count {}",
+        if offset.checked_add(count).is_none_or(|end| end > resource.frames) {
+            self.fail(format!(
+                "play range {}..{} exceeds resource frame count {}",
                 offset,
                 offset.saturating_add(count),
-                part.frames
+                resource.frames
             ));
+            return self;
         }
-        self.sequence = self.sequence.play(part.id, offset, count);
+        self.sequence = self.sequence.clone().play(resource.id, offset, count);
         self
     }
 
-    /// Load the first part, then stream each remaining part while replaying the
-    /// previous one, recycling the previous slot automatically.
-    pub fn stream_parts(self, parts: &[Part]) -> Self {
-        let Some((first, rest)) = parts.split_first() else {
-            return self.fail("stream_parts requires at least one part");
-        };
-        let mut previous = *first;
-        let mut script = self.load(previous).wait_loaded();
-        for &next in rest {
-            script = script.stream(next, previous);
-            previous = next;
-        }
-        script.play(previous)
-    }
-
-    /// Lower-level interleave. The previous part's slot is released after the
-    /// new load completes.
-    pub fn stream(mut self, next: Part, previous: Part) -> Self {
-        if next.id == previous.id {
-            return self.fail("cannot stream a part into itself");
-        }
-        self.sequence = self
-            .sequence
-            .stream_part(next.id, previous.id, previous.frames)
-            .recycle(previous.id);
-        self
-    }
-
-    pub fn repeat_count<F>(mut self, count: u16, body: F) -> Self
+    pub fn repeat_count<F>(&mut self, count: u16, body: F) -> &mut Self
     where
-        F: FnOnce(IntroScript) -> IntroScript,
+        F: FnOnce(&mut IntroScript),
     {
-        let body = body(IntroScript::raw("_repeat_body"));
-        self.propagate_body_error(&body);
+        if self.nested {
+            self.fail("repeats must not be nested");
+            return self;
+        }
+        let mut body_script = IntroScript::raw("_repeat_body", true);
+        body(&mut body_script);
+        self.propagate_body_error(&body_script);
         self.sequence.steps.push(SequenceStep::RepeatCount {
             count,
-            body: body.sequence.steps,
+            body: body_script.sequence.steps,
         });
         self
     }
 
-    pub fn repeat_until<F>(mut self, condition: Condition, body: F) -> Self
+    /// `LoadComplete` is a post-check loop: one whole body pass always plays
+    /// before the condition is tested, and the loop owns the load result check.
+    pub fn repeat_until<F>(&mut self, condition: Condition, body: F) -> &mut Self
     where
-        F: FnOnce(IntroScript) -> IntroScript,
+        F: FnOnce(&mut IntroScript),
     {
-        let body = body(IntroScript::raw("_until_body"));
-        self.propagate_body_error(&body);
+        if self.nested {
+            self.fail("repeats must not be nested");
+            return self;
+        }
+        let mut body_script = IntroScript::raw("_until_body", true);
+        body(&mut body_script);
+        self.propagate_body_error(&body_script);
         self.sequence.steps.push(SequenceStep::RepeatUntil {
             condition,
-            body: body.sequence.steps,
+            body: body_script.sequence.steps,
         });
         self
     }
@@ -334,7 +304,7 @@ struct ExplicitFrame {
 pub struct IntroBuilder {
     entry_label: String,
     drive_ready_refreshes: u8,
-    demos: Vec<(String, DemoBuilder)>,
+    frame_resources: Vec<(String, DemoBuilder)>,
     frames: Vec<ExplicitFrame>,
     blobs: Vec<(String, Vec<u8>)>,
     planner_config: Option<MasterPlannerConfig>,
@@ -347,9 +317,9 @@ impl IntroBuilder {
         self
     }
 
-    /// Register one demo. Acts are numbered by registration order.
-    pub fn demo(mut self, name: impl Into<String>, demo: &DemoBuilder) -> Self {
-        self.demos.push((name.into(), demo.clone()));
+    /// Register one whole frame resource. Acts are numbered by registration order.
+    pub fn resource(mut self, name: impl Into<String>, demo: &DemoBuilder) -> Self {
+        self.frame_resources.push((name.into(), demo.clone()));
         self
     }
 
@@ -382,12 +352,12 @@ impl IntroBuilder {
 
     pub fn script<F>(self, script: F) -> Result<IntroBuild, IntroError>
     where
-        F: FnOnce(&IntroResources, IntroScript) -> Result<IntroScript, IntroError>,
+        F: FnOnce(&IntroResources, &mut IntroScript) -> Result<(), IntroError>,
     {
         let Self {
             entry_label,
             drive_ready_refreshes,
-            demos,
+            frame_resources,
             frames,
             blobs,
             planner_config,
@@ -399,10 +369,10 @@ impl IntroBuilder {
             None => MasterPlanner::with_defaults()?,
         };
 
-        let mut demo_ids = Vec::new();
-        for (act, (name, demo)) in demos.iter().enumerate() {
-            let ids = planner.add_demo_resources(act as u32 + 1, name, demo)?;
-            demo_ids.push((name.clone(), ids));
+        let mut frame_ids = Vec::new();
+        for (act, (name, demo)) in frame_resources.iter().enumerate() {
+            let id = planner.add_demo_resource(act as u32 + 1, name, demo)?;
+            frame_ids.push((name.clone(), id));
         }
 
         let mut explicit_frame_ids = Vec::new();
@@ -418,28 +388,27 @@ impl IntroBuilder {
         }
 
         let mut plan = planner.build()?;
-        let resources = build_resources(&plan, demo_ids, explicit_frame_ids, blob_ids)?;
+        let resources = build_resources(&plan, frame_ids, explicit_frame_ids, blob_ids)?;
 
-        let mut base_sequence = Sequence::new(entry_label).init();
+        let mut base_sequence = Sequence::new(&entry_label).init();
         if drive_ready_refreshes > 0 {
             base_sequence = base_sequence.wait_refreshes(drive_ready_refreshes);
         }
-        let scripted = script(
-            &resources,
-            IntroScript {
-                sequence: base_sequence,
-                error: None,
-            },
-        )?;
-        if let Some(message) = scripted.error {
+        let mut script_builder = IntroScript {
+            sequence: base_sequence,
+            error: None,
+            nested: false,
+        };
+        script(&resources, &mut script_builder)?;
+        if let Some(message) = script_builder.error {
             return Err(IntroError::InvalidScript(message));
         }
 
-        let sequence = scripted.sequence.end();
+        let sequence = script_builder.sequence.end();
         plan.allocate_slots(&sequence)?;
         plan.annotate_timing(&sequence);
 
-        let application = build_application(&plan, &sequence)?;
+        let application = build_application(&plan, &sequence, &entry_label)?;
         application.validate()?;
         let prg = ProgramGenerator::default().generate(application)?;
         let program_end = prg
@@ -468,7 +437,7 @@ impl Intro {
         IntroBuilder {
             entry_label: entry_label.into(),
             drive_ready_refreshes: DEFAULT_DRIVE_READY_REFRESHES,
-            demos: Vec::new(),
+            frame_resources: Vec::new(),
             frames: Vec::new(),
             blobs: Vec::new(),
             planner_config: None,
@@ -518,35 +487,26 @@ impl IntroBuild {
 
 fn build_resources(
     plan: &ResourcePlan,
-    demo_ids: Vec<(String, Vec<ResourceId>)>,
+    frame_ids: Vec<(String, ResourceId)>,
     explicit_frame_ids: Vec<(String, ResourceId)>,
     blob_ids: Vec<(String, ResourceId)>,
 ) -> Result<IntroResources, IntroError> {
     let mut resources = IntroResources::default();
 
-    for (demo_name, ids) in demo_ids {
-        let parts = ids
-            .iter()
-            .map(|id| part_from_plan(plan, *id))
-            .collect::<Result<Vec<_>, _>>()?;
-        for (index, part) in parts.iter().enumerate() {
-            resources.parts_by_name.insert(format!("{demo_name}_p{index}"), *part);
-        }
-        resources.part_groups.insert(demo_name, parts);
-    }
-
-    for (name, id) in explicit_frame_ids {
-        resources.parts_by_name.insert(name, part_from_plan(plan, id)?);
+    for (name, id) in frame_ids.into_iter().chain(explicit_frame_ids) {
+        resources
+            .frame_resources
+            .insert(name, frame_resource_from_plan(plan, id)?);
     }
 
     for (name, id) in blob_ids {
-        resources.blobs_by_name.insert(name, Blob { id });
+        resources.blobs.insert(name, Blob { id });
     }
 
     Ok(resources)
 }
 
-fn part_from_plan(plan: &ResourcePlan, id: ResourceId) -> Result<Part, IntroError> {
+fn frame_resource_from_plan(plan: &ResourcePlan, id: ResourceId) -> Result<FrameResource, IntroError> {
     let resource = plan
         .resources
         .iter()
@@ -556,14 +516,15 @@ fn part_from_plan(plan: &ResourcePlan, id: ResourceId) -> Result<Part, IntroErro
         .frame
         .as_ref()
         .ok_or_else(|| IntroError::InvalidScript(format!("resource {} is not a frame resource", resource.name)))?;
-    Ok(Part {
+    Ok(FrameResource {
         id,
         frames: frame.frame_count(),
     })
 }
 
-/// Builds the same four-module application as the former builder-private code.
-fn build_application(plan: &ResourcePlan, sequence: &Sequence) -> Result<Application, IntroError> {
+/// Builds `main`, `intro_sequence`, `resource_data`, the legacy `engine_data`
+/// placeholder, and the engine modules installed by `add_engine()`.
+fn build_application(plan: &ResourcePlan, sequence: &Sequence, entry_label: &str) -> Result<Application, IntroError> {
     let sequence_instructions = SequenceEmitter::new(plan).emit(sequence)?;
 
     let main = ModuleBuilder::default()
@@ -572,7 +533,7 @@ fn build_application(plan: &ResourcePlan, sequence: &Sequence) -> Result<Applica
             InstructionBuilder::default()
                 .add_basic_header()
                 .label("main_entry_point")
-                .jsr_addr(&sequence.name)
+                .jsr_addr(entry_label)
                 .rts()
                 .build(),
         )
@@ -619,9 +580,7 @@ fn build_application(plan: &ResourcePlan, sequence: &Sequence) -> Result<Applica
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{
-        builder::frame::FrameBuilder, command::update_text_mode_screen::UpdateTextModeScreen, sequence::SequenceEmitter,
-    };
+    use crate::{builder::frame::FrameBuilder, command::update_text_mode_screen::UpdateTextModeScreen};
     use c64_assembler::generator::{DasmGenerator, Generator};
     use cbm::disk::{file::FileOps, Disk, D64};
     use std::{
@@ -641,104 +600,24 @@ mod tests {
         demo
     }
 
-    fn legacy_parts(plan: &ResourcePlan, prefix: &str) -> Vec<Part> {
-        plan.resources
-            .iter()
-            .filter(|resource| resource.name.starts_with(prefix))
-            .filter_map(|resource| {
-                resource.frame.as_ref().map(|frame| Part {
-                    id: resource.id,
-                    frames: frame.frame_count(),
-                })
-            })
-            .collect()
-    }
-
-    fn legacy_application(plan: &ResourcePlan, sequence: &Sequence) -> Application {
-        let sequence_instructions = SequenceEmitter::new(plan).emit(sequence).unwrap();
-        let main = ModuleBuilder::default()
-            .name("main")
-            .instructions(
-                InstructionBuilder::default()
-                    .add_basic_header()
-                    .label("main_entry_point")
-                    .jsr_addr("intro_main")
-                    .rts()
-                    .build(),
-            )
-            .build();
-        let sequence_module = ModuleBuilder::default()
-            .name("intro_sequence")
-            .instructions(sequence_instructions)
-            .build();
-        let resource_module = ModuleBuilder::default()
-            .name("resource_data")
-            .instructions(
-                InstructionBuilder::default()
-                    .label("resource_table")
-                    .raw(&plan.encode_resource_table())
-                    .build(),
-            )
-            .build();
-        let legacy_stream_placeholder = ModuleBuilder::default()
-            .name("legacy_stream_placeholder")
-            .instructions(InstructionBuilder::default().label("engine_data").raw(&[0, 0]).build())
-            .build();
-
-        let mut builder = ApplicationBuilder::default();
-        builder.name("Intro").include_vic2_defines();
-        for (name, value) in plan.constants.iter() {
-            builder.define_address(name, *value);
-        }
-        builder
-            .module(main)
-            .module(sequence_module)
-            .module(resource_module)
-            .module(legacy_stream_placeholder)
-            .add_engine()
-            .build()
-            .unwrap()
-    }
-
-    fn legacy_build(act1: &DemoBuilder, act2: &DemoBuilder) -> (Vec<u8>, u64) {
-        let mut planner = MasterPlanner::with_defaults().unwrap();
-        planner.add_demo_resources(1, "act1", act1).unwrap();
-        planner.add_demo_resources(2, "act2", act2).unwrap();
-        let mut plan = planner.build().unwrap();
-
-        let mut parts = legacy_parts(&plan, "act1_p");
-        parts.extend(legacy_parts(&plan, "act2_p"));
-        let (first, rest) = parts.split_first().expect("legacy build needs parts");
-        let mut sequence = Sequence::new("intro_main")
-            .init()
-            .wait_refreshes(DEFAULT_DRIVE_READY_REFRESHES)
-            .load(first.id)
-            .wait_loaded();
-        let mut previous = *first;
-        for next in rest {
-            sequence = sequence
-                .stream_part(next.id, previous.id, previous.frames)
-                .recycle(previous.id);
-            previous = *next;
-        }
-        sequence = sequence.play(previous.id, 0, previous.frames).end();
-
-        plan.allocate_slots(&sequence).unwrap();
-        plan.annotate_timing(&sequence);
-        let application = legacy_application(&plan, &sequence);
-        application.validate().unwrap();
-        let prg = ProgramGenerator::default().generate(application).unwrap();
-        (prg, plan.plan_hash())
-    }
-
     fn facade_build(act1: &DemoBuilder, act2: &DemoBuilder) -> IntroBuild {
         Intro::new("intro_main")
             .drive_ready_refreshes(DEFAULT_DRIVE_READY_REFRESHES)
-            .demo("act1", act1)
-            .demo("act2", act2)
+            .resource("act1", act1)
+            .resource("act2", act2)
             .script(|resources, script| {
-                let parts = resources.parts(&["act1", "act2"])?;
-                Ok(script.stream_parts(&parts))
+                let act1 = resources.resource("act1")?;
+                let act2 = resources.resource("act2")?;
+
+                script.load(act1);
+                script.wait_loaded();
+
+                script.load(act2);
+                script.repeat_until(Condition::LoadComplete, |body| {
+                    body.play(act1);
+                });
+                script.play(act2);
+                Ok(())
             })
             .unwrap()
     }
@@ -749,25 +628,84 @@ mod tests {
     }
 
     #[test]
-    fn facade_matches_the_legacy_pipeline_byte_for_byte() {
-        let act1 = demo_with_frames(5);
-        let act2 = demo_with_frames(1);
-        let (legacy_prg, legacy_hash) = legacy_build(&act1, &act2);
-        let mut build = facade_build(&act1, &act2);
+    fn each_registered_act_is_one_resource_and_one_load_range() {
+        let build = facade_build(&demo_with_frames(5), &demo_with_frames(1));
 
-        assert_eq!(build.prg(), legacy_prg.as_slice());
-        assert_eq!(build.plan_hash(), legacy_hash);
+        assert_eq!(build.plan.resources.len(), 2);
+        assert_eq!(build.plan.ranges.len(), 2);
+        assert_eq!(build.plan.resources[0].name, "act1");
+        assert_eq!(build.plan.resources[1].name, "act2");
+        assert_eq!(build.plan.resources[0].frame.unwrap().frame_count(), 5);
+        assert_eq!(build.plan.resources[1].frame.unwrap().frame_count(), 1);
+        assert_eq!(build.plan.encode_resource_table().len(), 14);
+    }
 
-        let report = build.report_markdown();
-        assert!(report.contains("act1_p0"));
-        assert!(report.contains("boot"));
-        assert!(report.contains("| resource |"));
+    #[test]
+    fn one_frame_resource_can_occupy_consecutive_slots() {
+        let build = Intro::new("intro_main")
+            .frames("big", 1, 1, 200, vec![0xAA; 9000])
+            .script(|resources, script| {
+                let big = resources.resource("big")?;
+                script.load(big);
+                script.wait_loaded();
+                script.play(big);
+                Ok(())
+            })
+            .unwrap();
+
+        assert_eq!(build.plan.resources.len(), 1);
+        assert_eq!(build.plan.resources[0].slot_count, 3);
+        assert_eq!(build.plan.ranges[0].dest, 0x4000);
+        assert_eq!(build.plan.ranges[0].payload_bytes, 9000);
+    }
+
+    #[test]
+    fn script_spells_out_load_play_repeat_until_loaded() {
+        let build = facade_build(&demo_with_frames(2), &demo_with_frames(1));
+        let act1 = build.plan.id("act1");
+        let act2 = build.plan.id("act2");
+        let act1_play = SequenceStep::PlayFrames {
+            resource: act1,
+            offset: 0,
+            count: 2,
+        };
+        let act2_play = SequenceStep::PlayFrames {
+            resource: act2,
+            offset: 0,
+            count: 1,
+        };
+
+        assert_eq!(build.sequence.steps[2], SequenceStep::Load(act1));
+        assert_eq!(build.sequence.steps[3], SequenceStep::WaitLoaded);
+        assert_eq!(build.sequence.steps[4], SequenceStep::Load(act2));
+        assert_eq!(
+            build.sequence.steps[5],
+            SequenceStep::RepeatUntil {
+                condition: Condition::LoadComplete,
+                body: vec![act1_play],
+            }
+        );
+        assert_eq!(build.sequence.steps[6], act2_play);
+        assert_eq!(
+            build
+                .sequence
+                .steps
+                .iter()
+                .filter(|step| matches!(step, SequenceStep::WaitLoaded))
+                .count(),
+            1
+        );
+        assert!(!build
+            .sequence
+            .steps
+            .iter()
+            .any(|step| matches!(step, SequenceStep::StreamPart { .. } | SequenceStep::Recycle(_))));
     }
 
     #[test]
     fn facade_emits_sequence_assembly_and_resource_table() {
         let build = facade_build(&demo_with_frames(3), &demo_with_frames(1));
-        let application = build_application(&build.plan, &build.sequence).unwrap();
+        let application = build_application(&build.plan, &build.sequence, "intro_main").unwrap();
         application.validate().unwrap();
         let source = DasmGenerator::default().generate(application.clone()).unwrap();
 
@@ -777,11 +715,11 @@ mod tests {
         assert!(source.contains("jsr engine__resource__use"));
         assert!(source.contains("jsr engine__frame__play_n"));
         assert!(source.contains("resource_table:"));
-        assert!(application.defines.iter().any(|define| define.name == "R_ACT1_P0"));
+        assert!(application.defines.iter().any(|define| define.name == "R_ACT1"));
         assert!(application
             .defines
             .iter()
-            .any(|define| define.name == format!("FRAMES_ACT1_P0")));
+            .any(|define| define.name == format!("FRAMES_ACT1")));
         assert!(source.contains("  jsr intro_main"));
         assert!(!source.contains("  jsr engine__stream__init"));
         assert!(!source.contains("  jsr engine__play_stream"));
@@ -793,16 +731,69 @@ mod tests {
     }
 
     #[test]
-    fn stream_parts_owns_the_load_replay_recycle_and_play_interleave() {
-        let build = facade_build(&demo_with_frames(1), &demo_with_frames(1));
+    fn script_can_place_its_own_loop_around_frame_playback() {
+        let build = Intro::new("intro_main")
+            .resource("act1", &demo_with_frames(2))
+            .script(|resources, script| {
+                let act1 = resources.resource("act1")?;
+                script.load(act1);
+                script.wait_loaded();
+                script.play(act1);
+                script.repeat_count(3, |body| {
+                    body.play(act1);
+                });
+                Ok(())
+            })
+            .unwrap();
         let steps = format!("{:?}", build.sequence.steps);
-        let p0 = build.plan.id("act1_p0");
-        let p1 = build.plan.id("act2_p0");
 
-        assert!(steps.contains(&format!("StreamPart {{ next: {p1}, previous: {p0}, frames: 1 }}")));
-        assert!(steps.contains(&format!("Recycle({p0})")));
-        assert!(steps.contains(&format!("PlayFrames {{ resource: {p1}, offset: 0, count: 1 }}")));
-        assert!(!steps.contains("RepeatUntil { condition: LoadComplete"));
+        assert!(steps.contains("RepeatCount"));
+        assert!(steps.contains("PlayFrames"));
+        assert!(!steps.contains("StreamPart"));
+    }
+
+    #[test]
+    fn loads_and_repeats_must_stay_at_the_top_level() {
+        let demo = demo_with_frames(2);
+
+        let nested_load = Intro::new("intro_main")
+            .resource("act1", &demo)
+            .script(|resources, script| {
+                let act1 = resources.resource("act1")?;
+                script.repeat_count(2, |body| {
+                    body.load(act1);
+                });
+                Ok(())
+            })
+            .unwrap_err();
+        assert!(matches!(nested_load, IntroError::InvalidScript(_)));
+
+        let nested_wait = Intro::new("intro_main")
+            .resource("act1", &demo)
+            .script(|resources, script| {
+                let act1 = resources.resource("act1")?;
+                script.load(act1);
+                script.repeat_count(2, |body| {
+                    body.wait_loaded();
+                });
+                Ok(())
+            })
+            .unwrap_err();
+        assert!(matches!(nested_wait, IntroError::InvalidScript(_)));
+
+        let nested_repeat = Intro::new("intro_main")
+            .resource("act1", &demo)
+            .script(|resources, script| {
+                let act1 = resources.resource("act1")?;
+                script.repeat_count(2, |body| {
+                    body.repeat_until(Condition::LoadComplete, |inner| {
+                        inner.play(act1);
+                    });
+                });
+                Ok(())
+            })
+            .unwrap_err();
+        assert!(matches!(nested_repeat, IntroError::InvalidScript(_)));
     }
 
     #[test]
@@ -810,32 +801,26 @@ mod tests {
         let demo = demo_with_frames(1);
 
         let error = Intro::new("intro_main")
-            .demo("act1", &demo)
-            .script(|resources, script| {
-                resources.part("missing")?;
-                Ok(script)
+            .resource("act1", &demo)
+            .script(|resources, _| {
+                resources.resource("missing")?;
+                Ok(())
             })
             .unwrap_err();
         assert!(matches!(error, IntroError::UnknownResource(_)));
 
         let error = Intro::new("intro_main")
-            .demo("act1", &demo)
-            .script(|resources, script| {
-                resources.parts(&["missing"])?;
-                Ok(script)
-            })
-            .unwrap_err();
-        assert!(matches!(error, IntroError::MissingPart(_)));
-
-        let error = Intro::new("intro_main")
-            .demo("act1", &demo)
-            .frames("act1_p0", 9, 1, 1, vec![1])
-            .script(|_, script| Ok(script))
+            .resource("act1", &demo)
+            .frames("act1", 9, 1, 1, vec![1])
+            .script(|_, _| Ok(()))
             .unwrap_err();
         assert!(matches!(error, IntroError::Plan(PlanError::DuplicateName(_))));
 
         let error = Intro::new("intro_main")
-            .script(|_, script| Ok(script.wait_loaded()))
+            .script(|_, script| {
+                script.wait_loaded();
+                Ok(())
+            })
             .unwrap_err();
         assert!(matches!(error, IntroError::Emit(EmitError::Validation(_))));
 
@@ -843,18 +828,18 @@ mod tests {
             .blob("music", vec![0; 16])
             .script(|resources, script| {
                 let music = resources.blob("music")?;
-                Ok(script.load(music))
+                script.load(music);
+                Ok(())
             })
             .unwrap_err();
         assert!(matches!(error, IntroError::Emit(EmitError::Validation(_))));
 
         let error = Intro::new("intro_main")
             .script(|_, script| {
-                let mut script = script;
                 for _ in 0..2000 {
-                    script = script.wait_refreshes(1);
+                    script.wait_refreshes(1);
                 }
-                Ok(script)
+                Ok(())
             })
             .unwrap_err();
         assert!(matches!(error, IntroError::ProgramTooLarge { .. }));
@@ -890,7 +875,7 @@ mod tests {
     #[test]
     fn disk_write_errors_are_reported_not_panics() {
         let error = Intro::new("intro_main")
-            .script(|_, script| Ok(script))
+            .script(|_, _| Ok(()))
             .unwrap()
             .write_disk(&std::env::temp_dir(), "development", b"FY", "intro")
             .unwrap_err();
@@ -902,7 +887,16 @@ mod tests {
         let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../builder/src/main.rs");
         let source = fs::read_to_string(path).unwrap();
 
-        for required in ["Intro::new", ".demo(", ".script(", ".write_disk("] {
+        for required in [
+            "Intro::new",
+            ".resource(",
+            ".script(",
+            ".load(",
+            ".play(",
+            "repeat_until",
+            "Condition::LoadComplete",
+            ".write_disk(",
+        ] {
             assert!(source.contains(required), "builder main is missing {required}");
         }
         for forbidden in [
@@ -912,6 +906,11 @@ mod tests {
             "ApplicationBuilder",
             "ProgramGenerator",
             "write_master_ranges",
+            "stream_parts",
+            "stream(",
+            ".parts(",
+            ".part(",
+            ".demo(",
         ] {
             assert!(!source.contains(forbidden), "builder main still uses {forbidden}");
         }

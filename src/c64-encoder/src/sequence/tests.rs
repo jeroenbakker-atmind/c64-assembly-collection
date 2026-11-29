@@ -192,13 +192,48 @@ fn validation_rejects_unbalanced_loads() {
 }
 
 #[test]
+fn validation_rejects_loading_inside_a_repeat() {
+    let nested_load = Sequence::new("bad").init().repeat_count(2, |body| body.load(0)).end();
+    assert!(SequenceEmitter::validate(&nested_load).is_err());
+
+    let nested_wait = Sequence::new("bad")
+        .init()
+        .load(0)
+        .repeat_until(Condition::LoadComplete, |body| body.wait_loaded().play(1, 0, 1))
+        .end();
+    assert!(SequenceEmitter::validate(&nested_wait).is_err());
+
+    let nested_init = Sequence::new("bad")
+        .init()
+        .repeat_count(2, |body| body.init().wait_refreshes(1))
+        .end();
+    assert!(SequenceEmitter::validate(&nested_init).is_err());
+}
+
+#[test]
+fn validation_rejects_nested_repeats() {
+    let nested_count = Sequence::new("bad")
+        .init()
+        .repeat_count(2, |body| body.repeat_count(2, |inner| inner.wait_refreshes(1)))
+        .end();
+    assert!(SequenceEmitter::validate(&nested_count).is_err());
+
+    let nested_until = Sequence::new("bad")
+        .init()
+        .repeat_count(2, |body| {
+            body.repeat_until(Condition::DiskTurned, |inner| inner.wait_refreshes(1))
+        })
+        .end();
+    assert!(SequenceEmitter::validate(&nested_until).is_err());
+}
+
+#[test]
 fn validation_allows_replaying_a_loaded_part_while_another_load_is_pending() {
     let plan = example_plan();
     let sequence = Sequence::new("intro")
         .init()
         .load(plan.id("act1_p1"))
         .repeat_until(Condition::LoadComplete, |body| body.play(plan.id("act1_p0"), 0, 10))
-        .wait_loaded()
         .end();
     assert!(SequenceEmitter::new(&plan).emit(&sequence).is_ok());
 
@@ -216,6 +251,31 @@ fn validation_allows_replaying_a_loaded_part_while_another_load_is_pending() {
         .wait_loaded()
         .end();
     assert!(SequenceEmitter::validate(&busy_wait_only).is_err());
+}
+
+#[test]
+fn load_complete_loop_plays_one_full_pass_and_owns_the_wait() {
+    let plan = example_plan();
+    let sequence = Sequence::new("intro")
+        .init()
+        .load(plan.id("act1_p1"))
+        .repeat_until(Condition::LoadComplete, |body| body.play(plan.id("act1_p0"), 0, 10))
+        .end();
+
+    let text = SequenceEmitter::new(&plan).emit_asm_text(&sequence).unwrap();
+    let loop_index = text.find("seq_until_0:").unwrap();
+    let play_index = text.find("    jsr engine__frame__play_n").unwrap();
+    let condition_index = text.find("    jsr engine__condition__load_complete").unwrap();
+    let done_index = text.find("seq_until_0_done:").unwrap();
+    let wait_index = text.find("    jsr engine__loader__wait_loaded").unwrap();
+
+    assert!(loop_index < play_index);
+    assert!(play_index < condition_index);
+    assert!(condition_index < done_index);
+    assert!(done_index < wait_index);
+    assert_eq!(text.matches("    jsr engine__loader__wait_loaded").count(), 1);
+    assert!(text.contains("    bcc seq_wait_ok_"));
+    assert!(text.contains("    jmp seq_error_abort"));
 }
 
 #[test]
@@ -454,7 +514,7 @@ fn stream_part_reports_lead_frames_for_the_next_resource() {
 }
 
 #[test]
-fn demo_resources_split_on_frame_and_slot_boundaries() {
+fn demo_is_one_resource_spanning_as_many_slots_as_needed() {
     let mut config = MasterPlannerConfig::default();
     config.slot_size = 32;
     let mut planner = MasterPlanner::new(config).unwrap();
@@ -463,12 +523,17 @@ fn demo_resources_split_on_frame_and_slot_boundaries() {
         demo.frame(FrameBuilder::default().clear_screen_chars(0).build());
     }
 
-    let ids = planner.add_demo_resources(1, "act1", &demo).unwrap();
+    let id = planner.add_demo_resource(1, "act1", &demo).unwrap();
     let plan = planner.build().unwrap();
-    assert!(ids.len() > 1);
+
+    assert_eq!(plan.resources.len(), 1);
+    assert_eq!(plan.ranges.len(), 1);
+    assert_eq!(id, plan.resources[0].id);
+    assert_eq!(plan.resources[0].name, "act1");
     assert_eq!(plan.resources[0].frame.unwrap().first, 1);
-    assert_eq!(plan.resources[0].name, "act1_p0");
-    assert!(plan.resources.iter().all(|resource| resource.slot.is_some()));
+    assert_eq!(plan.resources[0].frame.unwrap().last, 12);
+    assert!(plan.resources[0].slot_count > 1);
+    assert!(plan.resources[0].slot.is_some());
 }
 
 #[test]
@@ -531,6 +596,32 @@ fn slot_allocator_reuses_only_after_recycle() {
     assert_eq!(slots[6], slots[0]);
     assert_eq!(plan.ranges[6].dest, plan.ranges[0].dest);
     assert_eq!(plan.constants.get("DEST_CHUNK6"), Some(plan.ranges[0].dest));
+}
+
+#[test]
+fn slot_allocator_reserves_consecutive_slots_for_one_resource() {
+    let mut planner = MasterPlanner::with_defaults().unwrap();
+    planner.add_frame_resource("big", 1, 1, 40, vec![0xAA; 9000]).unwrap();
+    planner.add_frame_resource("small", 2, 41, 50, vec![0xBB; 100]).unwrap();
+    let mut plan = planner.build().unwrap();
+
+    let sequence = Sequence::new("intro")
+        .init()
+        .load(plan.id("big"))
+        .wait_loaded()
+        .load(plan.id("small"))
+        .wait_loaded()
+        .play(plan.id("big"), 0, 40)
+        .play(plan.id("small"), 0, 10)
+        .end();
+    plan.allocate_slots(&sequence).unwrap();
+
+    assert_eq!(plan.resources[0].slot, Some(0));
+    assert_eq!(plan.resources[0].slot_count, 3);
+    assert_eq!(plan.resources[0].dest, 0x4000);
+    assert_eq!(plan.resources[1].slot, Some(3));
+    assert_eq!(plan.ranges[0].payload_bytes, 9000);
+    assert_eq!(plan.ranges[1].dest, 0x7000);
 }
 
 #[test]

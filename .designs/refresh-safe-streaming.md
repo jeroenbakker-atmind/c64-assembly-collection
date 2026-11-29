@@ -126,8 +126,9 @@ In `SequenceEmitter::validate` (`emit.rs:293-404`):
 
 1. `StreamPart.frames` must be > 0 (already enforced).
 2. A `StreamPart` target must not be recycled before its completion wait; existing slot lifetime checks already cover this.
-3. `RepeatUntil(LoadComplete)` bodies must contain at least one `PlayFrames`/`WaitRefreshes` step so a busy-wait loop cannot be emitted silently.
-4. Cold-start waits remain explicit in the script; their zero-lead state is reported as `Boot` rather than being rejected.
+3. `RepeatUntil(LoadComplete)` bodies must contain at least one `PlayFrames`/`WaitRefreshes` step so a busy-wait loop cannot be emitted silently. The loop is post-check, so one whole pass always plays before completion is sampled.
+4. Loading stays at the top level: `Init`, `Load`, and `WaitLoaded` are rejected inside any repeat body; repeats are also rejected inside repeats. The façade surfaces the same violations as `IntroError::InvalidScript`.
+5. Cold-start waits remain explicit in the script; their zero-lead state is reported as `Boot` rather than being rejected.
 
 `LOADER_WAIT_REQUIRED` is explicitly out of scope: it is not needed because validation guarantees only one active load.
 

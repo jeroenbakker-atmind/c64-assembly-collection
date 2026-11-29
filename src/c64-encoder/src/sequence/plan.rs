@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fmt;
 
 use c64::create_disk::MasteredRange;
@@ -282,16 +282,30 @@ impl MasterPlanner {
         if last_frame < first_frame {
             return Err(PlanError::InvalidResource(format!("{name}: last_frame < first_frame")));
         }
-        if encoded_bytes.is_empty() || encoded_bytes.len() > self.config.slot_size as usize {
-            return Err(PlanError::OutOfMemory(format!(
-                "{name}: {} bytes exceeds frame slot size {}",
-                encoded_bytes.len(),
-                self.config.slot_size
+        if encoded_bytes.is_empty() {
+            return Err(PlanError::InvalidResource(format!(
+                "{name}: empty resources are not supported"
             )));
         }
 
+        let required_slots =
+            (encoded_bytes.len() + self.config.slot_size as usize - 1) / self.config.slot_size as usize;
+        if required_slots > self.config.slot_count as usize {
+            return Err(PlanError::OutOfMemory(format!(
+                "{name}: {} bytes needs {required_slots} of {} frame slots",
+                encoded_bytes.len(),
+                self.config.slot_count
+            )));
+        }
+
+        // A provisional placement keeps reports readable before sequence
+        // lifetimes are known. `allocate_slots` is authoritative.
         let slot = (self.frame_resource_index % self.config.slot_count as usize) as SlotId;
-        let dest = self.config.frame_region.base + slot as u16 * self.config.slot_size;
+        let dest = if slot as usize + required_slots <= self.config.slot_count as usize {
+            self.config.frame_region.base + slot as u16 * self.config.slot_size
+        } else {
+            self.config.frame_region.base
+        };
         if !self.config.frame_region.contains_range(dest, encoded_bytes.len()) {
             return Err(PlanError::OutOfMemory(format!(
                 "{name}: destination ${dest:04X} outside frame region"
@@ -309,10 +323,11 @@ impl MasterPlanner {
             }),
             dest,
             slot: Some(slot),
+            slot_count: required_slots as u8,
         };
         let id = resource.id;
         self.resources.push(resource);
-        self.frame_resource_index += 1;
+        self.frame_resource_index += required_slots;
         Ok(id)
     }
 
@@ -340,6 +355,7 @@ impl MasterPlanner {
             frame: None,
             dest,
             slot: None,
+            slot_count: 0,
         };
         let id = resource.id;
         self.resources.push(resource);
@@ -347,61 +363,34 @@ impl MasterPlanner {
         Ok(id)
     }
 
-    /// Splits one encoded act into frame resources at frame and slot boundaries.
-    pub fn add_demo_resources(
-        &mut self,
-        act: u32,
-        base_name: &str,
-        demo: &DemoBuilder,
-    ) -> Result<Vec<ResourceId>, PlanError> {
+    /// Add one encoded act as a single frame resource. The whole act is one
+    /// load range; it may occupy several consecutive frame slots.
+    pub fn add_demo_resource(&mut self, act: u32, name: &str, demo: &DemoBuilder) -> Result<ResourceId, PlanError> {
+        if demo.frames.is_empty() {
+            return Err(PlanError::InvalidResource(format!("{name}: no frames")));
+        }
         if demo.frames.len() > u16::MAX as usize {
             return Err(PlanError::InvalidResource(format!(
-                "{base_name}: more than {} frames",
+                "{name}: more than {} frames",
                 u16::MAX
             )));
         }
 
-        let mut ids = Vec::new();
-        let mut current = Vec::new();
-        let mut first = 1u16;
-        let mut last = 1u16;
-        let mut part = 0usize;
-
-        macro_rules! flush {
-            () => {{
-                if !current.is_empty() {
-                    let name = format!("{base_name}_p{part}");
-                    let id = self.add_frame_resource(name, act, first, last, std::mem::take(&mut current))?;
-                    ids.push(id);
-                    part += 1;
-                }
-            }};
-        }
-
+        let mut encoded_bytes = Vec::new();
         for (index, frame) in demo.frames.iter().enumerate() {
-            let frame_number = index as u16 + 1;
+            let frame_number = index + 1;
             let bytes = frame.frame_record_bytes();
             if bytes.len() > self.config.slot_size as usize {
                 return Err(PlanError::OutOfMemory(format!(
-                    "{base_name} frame {frame_number} is {} bytes, slot is {}",
+                    "{name} frame {frame_number} is {} bytes, slot is {}",
                     bytes.len(),
                     self.config.slot_size
                 )));
             }
-            if !current.is_empty() && current.len() + bytes.len() > self.config.slot_size as usize {
-                flush!();
-                first = frame_number;
-            }
-            if current.is_empty() {
-                first = frame_number;
-            }
-            current.extend_from_slice(&bytes);
-            last = frame_number;
+            encoded_bytes.extend_from_slice(&bytes);
         }
-        flush!();
-        let _ = part;
 
-        Ok(ids)
+        self.add_frame_resource(name, act, 1, demo.frames.len() as u16, encoded_bytes)
     }
 
     pub fn id(&self, name: &str) -> Result<ResourceId, PlanError> {
@@ -618,7 +607,7 @@ impl ResourcePlan {
         for resource in &self.resources {
             mix(&mut hash, resource.name.as_bytes());
             mix_u16(&mut hash, resource.dest);
-            mix(&mut hash, &[resource.slot.unwrap_or(u8::MAX)]);
+            mix(&mut hash, &[resource.slot.unwrap_or(u8::MAX), resource.slot_count]);
             if let Some(frame) = resource.frame.as_ref() {
                 mix_u16(&mut hash, frame.first);
                 mix_u16(&mut hash, frame.last);
@@ -642,13 +631,15 @@ impl ResourcePlan {
         hash
     }
 
-    /// Assign frame slots from explicit sequence lifetimes.
+    /// Assign consecutive frame slots from explicit sequence lifetimes.
     ///
-    /// A frame resource owns a slot from its `Load`/`StreamPart` until its
-    /// `Recycle`. Slots are reused only after the explicit release, so the
-    /// allocator cannot mistake "most recently played" for "still live".
+    /// A frame resource owns all of its slots from its `Load`/`StreamPart`
+    /// until its `Recycle`. Slots are reused only after the explicit release,
+    /// so the allocator cannot mistake "most recently played" for "still
+    /// live". This is an internal layout detail: one logical resource has one
+    /// load range even when it needs several slots.
     pub fn allocate_slots(&mut self, sequence: &Sequence) -> Result<(), PlanError> {
-        let mut free: VecDeque<SlotId> = (0..self.config.slot_count).collect();
+        let mut free: BTreeSet<SlotId> = (0..self.config.slot_count).collect();
         let mut live = BTreeMap::new();
         let mut assigned = BTreeMap::new();
         let mut retired = HashSet::new();
@@ -668,11 +659,11 @@ impl ResourcePlan {
             if resource.frame.is_none() {
                 continue;
             }
-            let slot = *assigned.get(&resource.id).ok_or_else(|| {
+            let slots = assigned.get(&resource.id).ok_or_else(|| {
                 PlanError::InvalidSlotLifetime(format!("frame resource {} is never loaded", resource.name))
             })?;
-            resource.slot = Some(slot);
-            resource.dest = base + slot as u16 * slot_size;
+            resource.slot = Some(slots[0]);
+            resource.dest = base + slots[0] as u16 * slot_size;
         }
 
         let destinations: BTreeMap<ResourceId, u16> = self
@@ -714,9 +705,9 @@ fn mix_u16(hash: &mut u64, value: u16) {
 fn allocate_slots_in_steps(
     resources: &[DiskResource],
     steps: &[SequenceStep],
-    free: &mut VecDeque<SlotId>,
-    live: &mut BTreeMap<ResourceId, SlotId>,
-    assigned: &mut BTreeMap<ResourceId, SlotId>,
+    free: &mut BTreeSet<SlotId>,
+    live: &mut BTreeMap<ResourceId, Vec<SlotId>>,
+    assigned: &mut BTreeMap<ResourceId, Vec<SlotId>>,
     retired: &mut HashSet<ResourceId>,
     in_loop: bool,
 ) -> Result<(), PlanError> {
@@ -728,7 +719,7 @@ fn allocate_slots_in_steps(
                         "loads must not be created inside a loop body".to_string(),
                     ));
                 }
-                allocate_one_slot(resources, *resource, free, live, assigned, retired)?;
+                allocate_resource_slots(resources, *resource, free, live, assigned, retired)?;
                 if let SequenceStep::StreamPart { previous, .. } = step {
                     if !live.contains_key(previous) {
                         return Err(PlanError::InvalidSlotLifetime(format!(
@@ -756,10 +747,12 @@ fn allocate_slots_in_steps(
                         resource.name
                     )));
                 }
-                let slot = live.remove(&resource.id).ok_or_else(|| {
+                let slots = live.remove(&resource.id).ok_or_else(|| {
                     PlanError::InvalidSlotLifetime(format!("resource {} is recycled while not live", resource.name))
                 })?;
-                free.push_back(slot);
+                for slot in slots {
+                    free.insert(slot);
+                }
                 retired.insert(resource.id);
             }
             SequenceStep::PlayFrames { resource, .. } => {
@@ -778,12 +771,12 @@ fn allocate_slots_in_steps(
     Ok(())
 }
 
-fn allocate_one_slot(
+fn allocate_resource_slots(
     resources: &[DiskResource],
     id: ResourceId,
-    free: &mut VecDeque<SlotId>,
-    live: &mut BTreeMap<ResourceId, SlotId>,
-    assigned: &mut BTreeMap<ResourceId, SlotId>,
+    free: &mut BTreeSet<SlotId>,
+    live: &mut BTreeMap<ResourceId, Vec<SlotId>>,
+    assigned: &mut BTreeMap<ResourceId, Vec<SlotId>>,
     retired: &mut HashSet<ResourceId>,
 ) -> Result<(), PlanError> {
     let resource = find_resource(resources, id)?;
@@ -802,12 +795,28 @@ fn allocate_one_slot(
             resource.name
         )));
     }
-    let slot = free
-        .pop_front()
-        .ok_or_else(|| PlanError::SlotExhausted(resource.name.clone()))?;
-    live.insert(id, slot);
-    assigned.insert(id, slot);
+    let count = resource.slot_count as usize;
+    if count == 0 {
+        return Err(PlanError::InvalidSlotLifetime(format!(
+            "frame resource {} needs at least one slot",
+            resource.name
+        )));
+    }
+    let slots = find_consecutive_slots(free, count).ok_or_else(|| PlanError::SlotExhausted(resource.name.clone()))?;
+    for slot in &slots {
+        free.remove(slot);
+    }
+    live.insert(id, slots.clone());
+    assigned.insert(id, slots);
     Ok(())
+}
+
+fn find_consecutive_slots(free: &BTreeSet<SlotId>, count: usize) -> Option<Vec<SlotId>> {
+    let slots: Vec<SlotId> = free.iter().copied().collect();
+    slots
+        .windows(count)
+        .find(|window| window[count - 1] as usize - window[0] as usize + 1 == count)
+        .map(|window| window.to_vec())
 }
 
 fn find_resource(resources: &[DiskResource], id: ResourceId) -> Result<&DiskResource, PlanError> {

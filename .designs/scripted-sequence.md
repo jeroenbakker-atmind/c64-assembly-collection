@@ -17,7 +17,7 @@ The important simplification in this design: **the sequence is authored in Rust,
 Rust’s job is the deterministic build-time work:
 
 - encode the animation into frame records,
-- split those records into disk resources,
+- turn each registered act into one disk resource (one load range, possibly several consecutive frame slots),
 - compute each resource’s exact byte count,
 - derive sector counts, track/sector starts, and destinations,
 - reserve raw D64 sectors,
@@ -190,7 +190,9 @@ The emitter enforces the single-job rule **in Rust, at build time**, before emit
 - `Load` is legal only when `active_load == None`; it sets `active_load = Some(id)`.
 - `WaitLoaded` is legal only when `active_load == Some(_)`; it clears the state.
 - `PlayFrames` is legal only when its resource is not `active_load`; it does not change the state.
-- `RepeatCount` / `RepeatUntil` bodies must be balanced: they start and end with `active_load == None`, so a loop cannot leak a pending load into the next iteration.
+- Loading is top-level only: `Load` and `WaitLoaded` are rejected inside any loop body.
+- Repeats do not nest: `RepeatCount` and `RepeatUntil` are rejected inside another repeat body. Loop bodies contain only playback and refresh steps.
+- `RepeatUntil(LoadComplete, ...)` may start with a pending load and owns it: the loop cannot create or clear a load inside the body, and it clears `active_load` on exit. Other conditions follow the balanced-loop rule.
 - `End` is legal only when `active_load == None`.
 
 Invalid sequences fail the build. There is deliberately **no** `LOADER_WAIT_REQUIRED` byte in zero page and no runtime guard branch: runtime code trusts the emitted sequence. The only runtime wait is `engine__loader__wait_loaded`, which polls the IRQ-driven completion flag.
@@ -207,7 +209,7 @@ The first column names the Rust sequence step; the second column is the emitted 
 | `PlayFrames(resource, offset, count)` | `lda #R_ID`, offset bytes, `jsr engine__resource__use`, count bytes, `jsr engine__frame__play_n` | Set `CURRENT_PTR`, then call `engine__frame__process` `count` times. |
 | `WaitRefreshes(n)` | `lda #n` / `jsr engine__refresh__wait_n` | Wait `n` refresh intervals. Useful for holds/act separators. |
 | `RepeatCount(n, body)` | generated label + `dex` / `bne` | Emit the body with a counted loop. Nesting is ordinary generated labels/branches. |
-| `RepeatUntil(condition, body)` | generated label + condition JSR + `beq`/`jmp` | Emit a post-test condition loop. Reserved for the later condition phase. |
+| `RepeatUntil(condition, body)` | generated label + condition JSR + `beq`/`jmp` | `MusicBefore`/`DiskTurned` use a top-test loop; `LoadComplete` uses a post-test loop so one whole pass always plays. |
 | `End` | `jsr engine__loader__deinit` / `jsr engine__deinit` / `rts` | Shut down cleanly. |
 
 The emitter inlines these patterns. The instruction blocks below are the emitted shape, not a hand-written macro library or a runtime parser.
@@ -919,7 +921,7 @@ impl<'a> SequenceEmitter<'a> {
 }
 ```
 
-`SequenceStep` is an authoring type, not a runtime opcode. `SequenceEmitter::emit` produces the assembler instructions that become a `Module` in `intro.prg`. Fluent methods on `Sequence` (`init()`, `load()`, `wait_loaded()`, `stream_part()`, `recycle()`, `play()`, `repeat_until()`, etc.) only construct this AST. `StreamPart` owns the load/replay/wait interleave and emits generated labels, a load-completion JSR, replay instructions, and a back-edge `jmp`; builders do not need to expose that loop themselves. `recycle()` emits no runtime code; it is the explicit slot lifetime marker consumed by `ResourcePlan::allocate_slots`.
+`SequenceStep` is an authoring type, not a runtime opcode. `SequenceEmitter::emit` produces the assembler instructions that become a `Module` in `intro.prg`. Fluent methods on `Sequence` (`init()`, `load()`, `wait_loaded()`, `stream_part()`, `recycle()`, `play()`, `repeat_until()`, etc.) only construct this AST. `StreamPart` is the advanced low-level primitive that owns the load/replay/wait interleave and emits generated labels, a load-completion JSR, replay instructions, and a back-edge `jmp`. The author-facing façade does not use it; it writes `load(act2)`, `repeat_until(LoadComplete, play(act1))`, `play(act2)`. `recycle()` emits no runtime code; it is the explicit slot lifetime marker consumed by `ResourcePlan::allocate_slots`.
 
 ### 8.3 MasterPlanner
 
@@ -946,7 +948,7 @@ Algorithm:
 1. **Input**: one or more `DemoBuilder`s (act 1, act 2) plus named byte blobs such as encoded music.
 2. **Frame records**: compute each `FrameBuilder::byte_size()` and keep the original bytes. Do not parse the global frame count; frame resources contain only frame records.
 3. **Resource splitting**: walk frames in playback order. Close a frame resource before adding a frame that would exceed `slot_size`. Force a close at act boundaries. Assign stable `ResourceId`s in creation order and derive each `name` from act/range (for example `act1_p0`). Assert `frame_count <= u16::MAX`.
-4. **Frame placement**: `ResourcePlan::allocate_slots` walks the finished sequence and assigns a slot at each `Load`/`StreamPart`. A slot stays live until its explicit `Recycle`, then returns to the free pool; destination is `frame_region.base + slot * slot_size`. Playing, reloading, or recycling outside those lifetimes is a build error.
+4. **Frame placement**: `ResourcePlan::allocate_slots` walks the finished sequence and assigns enough consecutive slots for each `Load`/`StreamPart`. All slots stay live until their resource's explicit `Recycle`, then return to the free pool; destination is `frame_region.base + first_slot * slot_size`. Playing, reloading, or recycling outside those lifetimes is a build error.
 5. **Auxiliary placement**: resources with `frame = None` get no frame slot. They are allocated from `music_region` using their actual `encoded_bytes.len()`. If the blob exceeds `$A000..$BFFF`, fail the build with the resource `name`, required size, and configured region. `requires_bank_out` is derived from the region and emitted into the generated startup code.
 6. **Known encoded size**: `encoded_bytes` is fixed. Compute `sector_count = ceil(encoded_bytes.len() / 256)`. Pad the last sector with `0x00`. `payload_bytes` remains exact.
 7. **Sector allocation**: consume logical sectors from the mastered stream order (§9). Store `start = (track, sector)` and derived `sector_count` in the generated `LoadRange`.
@@ -960,7 +962,7 @@ All allocation is deterministic: same encoded resources + same config ⇒ same t
 Intro authors normally use the façade. The lower-level `c64_encoder::sequence` types remain available as an advanced escape hatch, but an intro file only encodes acts, declares resources, scripts playback, and writes the disk:
 
 ```rust
-use c64_encoder::intro::{Intro, IntroError};
+use c64_encoder::intro::{Condition, Intro, IntroError};
 use cube_encoder::encode_act_demo;
 use std::path::Path;
 
@@ -970,17 +972,29 @@ fn build_dev_disk() -> Result<(), IntroError> {
 
     Intro::new("intro_main")
         .drive_ready_refreshes(20)
-        .demo("act1", &act1.demo)
-        .demo("act2", &act2.demo)
+        .resource("act1", &act1.demo)
+        .resource("act2", &act2.demo)
         .script(|resources, script| {
-            let parts = resources.parts(&["act1", "act2"])?;
-            Ok(script.stream_parts(&parts))
+            let act1 = resources.resource("act1")?;
+            let act2 = resources.resource("act2")?;
+
+            script.load(act1);
+            script.wait_loaded();
+
+            script.load(act2);
+            script.repeat_until(Condition::LoadComplete, |body| {
+                body.play(act1);
+            });
+            script.play(act2);
+            Ok(())
         })?
         .write_disk(Path::new("development.D64"), "development", b"FYR", "intro")
 }
 ```
 
-The façade hides `MasterPlanner`, numeric `ResourceId`s, slot allocation, `Init`/`End`, `SequenceEmitter`, application assembly, validation, timing annotation, and the raw-before-DOS mastering order. `Part`/`Blob` are opaque handles; a `Part` carries its hidden frame count, so scripts do not call `plan.frames(name)`. `stream_parts(&parts)` lowers to the same `Load`/`WaitLoaded`/`StreamPart`/`Recycle`/`PlayFrames` steps as the former builder-private helper.
+The façade hides `MasterPlanner`, numeric `ResourceId`s, consecutive slot allocation, `Init`/`End`, `SequenceEmitter`, application assembly, validation, timing annotation, and the raw-before-DOS mastering order. `FrameResource`/`Blob` are opaque handles; a `FrameResource` is one whole registered act and carries its hidden frame count, so scripts do not call `plan.frames(name)`. The script itself spells out `Load`/`WaitLoaded`/`PlayFrames`/`RepeatUntil`; there is no author-facing `stream_parts(...)`, `stream(...)`, `part(...)`, or `parts(...)` helper. Loop placement is authored with `repeat_count(...)` or `repeat_until(...)`.
+
+`repeat_until(LoadComplete, ...)` is a post-check loop: it always plays one full pass before checking the load result, and every loop body is a full pass. Completion before the loop starts or during a pass therefore switches only at a pass boundary. The loop owns the terminal load-result check, including abort on error, so no second `wait_loaded()` is needed. This replaces the façade's earlier use of the low-level `StreamPart` primitive; `StreamPart` remains available in the advanced `sequence` API.
 
 `IntroBuild::prg()`, `report_markdown()`, and `plan_hash()` expose the generated artifacts. `write_disk()` reserves every mastered raw sector in the BAM before adding the intro PRG and any explicit `extra_prg(...)` DOS files.
 
@@ -1170,7 +1184,7 @@ New tests:
 9. **D64 mastering** — build an in-memory D64, write raw ranges including music, add a DOS PRG, then read back raw sectors and assert BAM allocation prevents overlap.
 10. **Intro application validation** — `application.validate()` passes; generated PRG does not contain the legacy 11,624-byte literal; resource-table size is within expected bounds.
 11. **Backend selection and overlap** — the default engine contains the regular DOS-sector backend, tests can build the same entry points with the stub backend, and a CPU-level sequence test shows frame decoding progressing between `start` and `wait_loaded` for the same job.
-12. **Condition-loop emission** — `RepeatUntil(MusicBefore(_))` and `RepeatUntil(DiskTurned)` emit generated labels, condition JSR calls, `beq ..._done`, body instructions, and a back-edge `jmp`; no condition opcodes or runtime interpreter state are introduced.
+12. **Condition-loop emission** — `RepeatUntil(MusicBefore(_))` and `RepeatUntil(DiskTurned)` emit top-test generated labels, condition JSR calls, `beq ..._done`, body instructions, and a back-edge `jmp`; `RepeatUntil(LoadComplete)` emits a post-test pass with the terminal `wait_loaded` check after the loop. No condition opcodes or runtime interpreter state are introduced.
 
 ### 12.2 Emulator / hardware
 

@@ -64,7 +64,10 @@ pub struct DiskResource {
     pub encoded_bytes: Vec<u8>,
     pub frame: Option<FrameRange>,
     pub dest: u16,
+    /// First 4 KiB slot assigned to this resource; `None` before allocation.
     pub slot: Option<SlotId>,
+    /// Number of consecutive slots needed by the whole resource.
+    pub slot_count: u8,
 }
 
 /// Loader metadata derived from a `DiskResource`.

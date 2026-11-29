@@ -51,7 +51,8 @@ impl<'a> SequenceEmitter<'a> {
         self.validate_with_plan(sequence)?;
         let mut builder = InstructionBuilder::default();
         builder.label(&sequence.name);
-        self.emit_steps(&sequence.steps, &mut builder, ERROR_ABORT_LABEL)?;
+        let mut active = None;
+        self.emit_steps(&sequence.steps, &mut builder, ERROR_ABORT_LABEL, &mut active)?;
         if !matches!(sequence.steps.last(), Some(SequenceStep::End)) {
             self.emit_abort_block(&mut builder);
         }
@@ -62,7 +63,8 @@ impl<'a> SequenceEmitter<'a> {
     pub fn emit_asm_text(&mut self, sequence: &Sequence) -> Result<String, EmitError> {
         self.validate_with_plan(sequence)?;
         let mut lines = vec![format!("{}:", sequence.name)];
-        self.emit_text_steps(&sequence.steps, &mut lines, ERROR_ABORT_LABEL)?;
+        let mut active = None;
+        self.emit_text_steps(&sequence.steps, &mut lines, ERROR_ABORT_LABEL, &mut active)?;
         if !matches!(sequence.steps.last(), Some(SequenceStep::End)) {
             self.emit_text_abort_block(&mut lines);
         }
@@ -110,6 +112,7 @@ impl<'a> SequenceEmitter<'a> {
         steps: &[SequenceStep],
         builder: &mut InstructionBuilder,
         abort_label: &str,
+        active: &mut Option<ResourceId>,
     ) -> Result<(), EmitError> {
         for step in steps {
             match step {
@@ -121,9 +124,11 @@ impl<'a> SequenceEmitter<'a> {
                 }
                 SequenceStep::Load(resource) => {
                     builder.lda_imm(*resource).jsr_addr("engine__loader__start");
+                    *active = Some(*resource);
                 }
                 SequenceStep::WaitLoaded => {
                     self.emit_wait_loaded(builder, abort_label);
+                    *active = None;
                 }
                 SequenceStep::StreamPart { next, previous, frames } => {
                     let label = self.unique_label("stream");
@@ -132,6 +137,7 @@ impl<'a> SequenceEmitter<'a> {
                     let borrow_label = format!("{label}_borrow");
                     let not_complete_label = format!("{label}_not_complete");
                     builder.lda_imm(*next).jsr_addr("engine__loader__start");
+                    *active = Some(*next);
                     // Point CURRENT_PTR at the replayed resource once, then let
                     // each PlayFrames(1) advance it. Repeating resource__use on
                     // every frame would rewind to frame 0 and freeze the image.
@@ -183,6 +189,7 @@ impl<'a> SequenceEmitter<'a> {
                         .jmp_addr(&label);
                     builder.label(&done_label);
                     self.emit_wait_loaded(builder, abort_label);
+                    *active = None;
                 }
                 SequenceStep::Recycle(_) => {}
                 SequenceStep::PlayFrames {
@@ -209,27 +216,42 @@ impl<'a> SequenceEmitter<'a> {
                     // Body primitives clobber X, so preserve the loop counter on
                     // the stack around the emitted body.
                     builder.txa().pha();
-                    self.emit_steps(body, builder, abort_label)?;
+                    self.emit_steps(body, builder, abort_label, active)?;
                     builder.pla().tax().dex().bne_addr(&label);
                 }
                 SequenceStep::RepeatUntil { condition, body } => {
                     let label = self.unique_label("until");
                     let done_label = format!("{label}_done");
                     builder.label(&label);
-                    match condition {
-                        Condition::MusicBefore(position) => {
-                            builder.lda_imm(*position).jsr_addr("engine__condition__music_before");
+                    if *condition == Condition::LoadComplete {
+                        // Always play one whole pass before checking. A load that
+                        // finishes before the loop starts, or during a pass, still
+                        // switches only at the pass boundary.
+                        self.emit_steps(body, builder, abort_label, active)?;
+                        builder
+                            .jsr_addr("engine__condition__load_complete")
+                            .beq_addr(&done_label);
+                        builder.jmp_addr(&label).label(&done_label);
+                        // The condition is terminal for DONE and ERROR. Keep the
+                        // existing C=0/C=1 error contract without asking the author
+                        // to write a second, redundant WaitLoaded.
+                        if active.take().is_some() {
+                            self.emit_wait_loaded(builder, abort_label);
                         }
-                        Condition::DiskTurned => {
-                            builder.jsr_addr("engine__condition__disk_turned");
+                    } else {
+                        match condition {
+                            Condition::MusicBefore(position) => {
+                                builder.lda_imm(*position).jsr_addr("engine__condition__music_before");
+                            }
+                            Condition::DiskTurned => {
+                                builder.jsr_addr("engine__condition__disk_turned");
+                            }
+                            Condition::LoadComplete => unreachable!(),
                         }
-                        Condition::LoadComplete => {
-                            builder.jsr_addr("engine__condition__load_complete");
-                        }
+                        builder.beq_addr(&done_label);
+                        self.emit_steps(body, builder, abort_label, active)?;
+                        builder.jmp_addr(&label).label(&done_label);
                     }
-                    builder.beq_addr(&done_label);
-                    self.emit_steps(body, builder, abort_label)?;
-                    builder.jmp_addr(&label).label(&done_label);
                 }
                 SequenceStep::End => {
                     builder
@@ -265,6 +287,7 @@ impl<'a> SequenceEmitter<'a> {
         steps: &[SequenceStep],
         lines: &mut Vec<String>,
         abort_label: &str,
+        active: &mut Option<ResourceId>,
     ) -> Result<(), EmitError> {
         for step in steps {
             match step {
@@ -276,9 +299,11 @@ impl<'a> SequenceEmitter<'a> {
                 SequenceStep::Load(resource) => {
                     lines.push(format!("    lda #{resource}"));
                     lines.push("    jsr engine__loader__start".to_string());
+                    *active = Some(*resource);
                 }
                 SequenceStep::WaitLoaded => {
                     self.emit_text_wait_loaded(lines, abort_label);
+                    *active = None;
                 }
                 SequenceStep::StreamPart { next, previous, frames } => {
                     let label = self.unique_label("stream");
@@ -288,6 +313,7 @@ impl<'a> SequenceEmitter<'a> {
                     let not_complete_label = format!("{label}_not_complete");
                     lines.push(format!("    lda #{next}"));
                     lines.push("    jsr engine__loader__start".to_string());
+                    *active = Some(*next);
                     // Point CURRENT_PTR at the replayed resource once, then let
                     // each PlayFrames(1) advance it. Repeating resource__use on
                     // every frame would rewind to frame 0 and freeze the image.
@@ -337,6 +363,7 @@ impl<'a> SequenceEmitter<'a> {
                     lines.push(format!("    jmp {label}"));
                     lines.push(format!("{done_label}:"));
                     self.emit_text_wait_loaded(lines, abort_label);
+                    *active = None;
                 }
                 SequenceStep::Recycle(resource) => {
                     lines.push(format!("    ; recycle {resource} (build-time slot release)"));
@@ -364,7 +391,7 @@ impl<'a> SequenceEmitter<'a> {
                     lines.push(format!("{label}:"));
                     lines.push("    txa".to_string());
                     lines.push("    pha".to_string());
-                    self.emit_text_steps(body, lines, abort_label)?;
+                    self.emit_text_steps(body, lines, abort_label, active)?;
                     lines.push("    pla".to_string());
                     lines.push("    tax".to_string());
                     lines.push("    dex".to_string());
@@ -374,22 +401,33 @@ impl<'a> SequenceEmitter<'a> {
                     let label = self.unique_label("until");
                     let done_label = format!("{label}_done");
                     lines.push(format!("{label}:"));
-                    match condition {
-                        Condition::MusicBefore(position) => {
-                            lines.push(format!("    lda #{position}"));
-                            lines.push("    jsr engine__condition__music_before".to_string());
+                    if *condition == Condition::LoadComplete {
+                        lines.push("    ; one complete pass before the completion check".to_string());
+                        self.emit_text_steps(body, lines, abort_label, active)?;
+                        lines.push("    jsr engine__condition__load_complete".to_string());
+                        lines.push(format!("    beq {done_label}"));
+                        lines.push(format!("    jmp {label}"));
+                        lines.push(format!("{done_label}:"));
+                        if active.take().is_some() {
+                            lines.push("    ; terminal load result: C=0 done, C=1 error".to_string());
+                            self.emit_text_wait_loaded(lines, abort_label);
                         }
-                        Condition::DiskTurned => {
-                            lines.push("    jsr engine__condition__disk_turned".to_string());
+                    } else {
+                        match condition {
+                            Condition::MusicBefore(position) => {
+                                lines.push(format!("    lda #{position}"));
+                                lines.push("    jsr engine__condition__music_before".to_string());
+                            }
+                            Condition::DiskTurned => {
+                                lines.push("    jsr engine__condition__disk_turned".to_string());
+                            }
+                            Condition::LoadComplete => unreachable!(),
                         }
-                        Condition::LoadComplete => {
-                            lines.push("    jsr engine__condition__load_complete".to_string());
-                        }
+                        lines.push(format!("    beq {done_label}"));
+                        self.emit_text_steps(body, lines, abort_label, active)?;
+                        lines.push(format!("    jmp {label}"));
+                        lines.push(format!("{done_label}:"));
                     }
-                    lines.push(format!("    beq {done_label}"));
-                    self.emit_text_steps(body, lines, abort_label)?;
-                    lines.push(format!("    jmp {label}"));
-                    lines.push(format!("{done_label}:"));
                 }
                 SequenceStep::End => {
                     lines.push(format!("{abort_label}:"));
@@ -428,11 +466,17 @@ fn validate_steps(steps: &[SequenceStep], active: &mut Option<ResourceId>, in_lo
     for (index, step) in steps.iter().enumerate() {
         match step {
             SequenceStep::Init => {
+                if in_loop {
+                    return Err(EmitError::Validation("Init must not appear in a loop body".to_string()));
+                }
                 if index != 0 {
                     return Err(EmitError::Validation("Init must be the first step".to_string()));
                 }
             }
             SequenceStep::Load(resource) => {
+                if in_loop {
+                    return Err(EmitError::Validation("Load must not appear in a loop body".to_string()));
+                }
                 if active.is_some() {
                     return Err(EmitError::Validation(
                         "Load emitted while another load is pending".to_string(),
@@ -441,6 +485,11 @@ fn validate_steps(steps: &[SequenceStep], active: &mut Option<ResourceId>, in_lo
                 *active = Some(*resource);
             }
             SequenceStep::WaitLoaded => {
+                if in_loop {
+                    return Err(EmitError::Validation(
+                        "WaitLoaded must not appear in a loop body".to_string(),
+                    ));
+                }
                 if active.take().is_none() {
                     return Err(EmitError::Validation("WaitLoaded without a pending Load".to_string()));
                 }
@@ -498,6 +547,9 @@ fn validate_steps(steps: &[SequenceStep], active: &mut Option<ResourceId>, in_lo
                 }
             }
             SequenceStep::RepeatCount { count, body } => {
+                if in_loop {
+                    return Err(EmitError::Validation("repeats must not be nested".to_string()));
+                }
                 if *count == 0 {
                     return Err(EmitError::Validation("RepeatCount count must be non-zero".to_string()));
                 }
@@ -507,6 +559,9 @@ fn validate_steps(steps: &[SequenceStep], active: &mut Option<ResourceId>, in_lo
                 validate_loop_body(body, active)?;
             }
             SequenceStep::RepeatUntil { condition, body } => {
+                if in_loop {
+                    return Err(EmitError::Validation("repeats must not be nested".to_string()));
+                }
                 if *condition == Condition::LoadComplete
                     && !body
                         .iter()
@@ -517,6 +572,11 @@ fn validate_steps(steps: &[SequenceStep], active: &mut Option<ResourceId>, in_lo
                     ));
                 }
                 validate_loop_body(body, active)?;
+                if *condition == Condition::LoadComplete {
+                    // A LoadComplete loop owns the pending load: it checks until
+                    // the terminal DONE/ERROR state and emits the result check.
+                    *active = None;
+                }
             }
             SequenceStep::End => {
                 if in_loop {

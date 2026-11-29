@@ -32,7 +32,7 @@ pub struct Intro;             // entry point
 pub struct IntroBuilder;      // resources + config + script closure
 pub struct IntroResources;    // name -> opaque handles
 pub struct IntroScript;       // wraps Sequence internally
-pub struct Part;              // Copy; carries hidden ResourceId + frame count
+pub struct FrameResource;     // Copy; one whole act: hidden ResourceId + frame count
 pub struct Blob;              // Copy; carries hidden ResourceId
 pub struct IntroBuild;        // PRG + plan + reports; private fields
 pub struct IntroConfig;       // defaults hide MasterPlannerConfig
@@ -49,8 +49,8 @@ impl Intro {
 impl IntroBuilder {
     pub fn drive_ready_refreshes(self, refreshes: u8) -> Self;
 
-    // One call per demo; maps to MasterPlanner::add_demo_resources.
-    pub fn demo(self, name: impl Into<String>, demo: &DemoBuilder) -> Self;
+    // One call per encoded frame resource; maps to add_demo_resources.
+    pub fn resource(self, name: impl Into<String>, demo: &DemoBuilder) -> Self;
 
     // Explicit resource definitions for non-demo data.
     pub fn frames(
@@ -68,7 +68,7 @@ impl IntroBuilder {
 
     pub fn script<F>(self, script: F) -> Result<IntroBuild, IntroError>
     where
-        F: FnOnce(&IntroResources, IntroScript) -> Result<IntroScript, IntroError>;
+        F: FnOnce(&IntroResources, &mut IntroScript) -> Result<(), IntroError>;
 
     // Optional DOS files besides the intro PRG. Defaults to none, matching the
     // current working-tree direction where extra PRGs were removed from package_dev.
@@ -76,37 +76,29 @@ impl IntroBuilder {
 }
 
 impl IntroResources {
-    pub fn part(&self, name: &str) -> Result<Part, IntroError>;
+    pub fn resource(&self, name: &str) -> Result<FrameResource, IntroError>;
     pub fn blob(&self, name: &str) -> Result<Blob, IntroError>;
-
-    // Parts registered by demo name, in registration order; no prefix parsing.
-    pub fn parts(&self, demo_names: &[&str]) -> Result<Vec<Part>, IntroError>;
 }
 
 impl IntroScript {
     // Init and End are appended by IntroBuilder; no user call needed.
-    pub fn wait_refreshes(self, refreshes: u8) -> Self;
-    pub fn load<H: Handle>(self, resource: H) -> Self;
-    pub fn wait_loaded(self) -> Self;
+    // Methods borrow the builder so the closure reads as ordinary statements.
+    pub fn wait_refreshes(&mut self, refreshes: u8) -> &mut Self;
+    pub fn load<H: Handle>(&mut self, resource: H) -> &mut Self;
+    pub fn wait_loaded(&mut self) -> &mut Self;
 
-    // Part carries its own frame count; no plan.frames(name) call.
-    pub fn play(self, part: Part) -> Self;
-    pub fn play_range(self, part: Part, offset: u16, count: u16) -> Self;
-
-    // High-level interleave: first load + wait, stream the rest with automatic
-    // Recycle of the previous part, then play the final part.
-    pub fn stream_parts(self, parts: &[Part]) -> Self;
-
-    // Lower-level handle-based form; still recycles `previous` automatically.
-    pub fn stream(self, next: Part, previous: Part) -> Self;
+    // One `play` covers the whole registered resource. FrameResource carries
+    // its own frame count; no plan.frames(name) call and no part iteration.
+    pub fn play(&mut self, resource: FrameResource) -> &mut Self;
+    pub fn play_range(&mut self, resource: FrameResource, offset: u16, count: u16) -> &mut Self;
 
     // Deferred: Goto/Label support is described in intro-loop-goto.md and is
     // deliberately not implemented by this API.
-    // pub fn label(self, name: impl Into<String>) -> Self;
-    // pub fn goto(self, name: impl Into<String>) -> Self;
+    // pub fn label(&mut self, name: impl Into<String>) -> &mut Self;
+    // pub fn goto(&mut self, name: impl Into<String>) -> &mut Self;
 
-    pub fn repeat_count<F>(self, count: u16, body: F) -> Self;
-    pub fn repeat_until<F>(self, condition: Condition, body: F) -> Self;
+    pub fn repeat_count<F>(&mut self, count: u16, body: F) -> &mut Self;
+    pub fn repeat_until<F>(&mut self, condition: Condition, body: F) -> &mut Self;
 }
 
 impl IntroBuild {
@@ -125,14 +117,14 @@ impl IntroBuild {
 }
 ```
 
-`Part` and `Blob` should be opaque handles: `ResourceId` stays private, and the runtime table is unchanged at 7 bytes/resource (`track`, `start_sector`, `sector_count`, `dest_lo`, `dest_hi`, `payload_lo`, `payload_hi`). Resource `name` remains build-time diagnostic/symbol data only.
+`FrameResource` and `Blob` are opaque handles: `ResourceId` stays private, and the runtime table is unchanged at 7 bytes/resource (`track`, `start_sector`, `sector_count`, `dest_lo`, `dest_hi`, `payload_lo`, `payload_hi`). A registered act produces exactly one row even when its frames need several consecutive 4 KiB slots. Resource `name` remains build-time diagnostic/symbol data only.
 
 ## 4. Short example file
 
 The user file should look roughly like this:
 
 ```rust
-use c64_encoder::intro::{Intro, IntroError};
+use c64_encoder::intro::{Condition, Intro, IntroError};
 use cube_encoder::encode_act_demo;
 use std::path::Path;
 
@@ -142,11 +134,21 @@ fn main() -> Result<(), IntroError> {
 
     let intro = Intro::new("intro_main")
         .drive_ready_refreshes(20)
-        .demo("act1", &act1.demo)
-        .demo("act2", &act2.demo)
+        .resource("act1", &act1.demo)
+        .resource("act2", &act2.demo)
         .script(|resources, script| {
-            let parts = resources.parts(&["act1", "act2"])?;
-            Ok(script.stream_parts(&parts))
+            let act1 = resources.resource("act1")?;
+            let act2 = resources.resource("act2")?;
+
+            script.load(act1);
+            script.wait_loaded();
+
+            script.load(act2);
+            script.repeat_until(Condition::LoadComplete, |body| {
+                body.play(act1);
+            });
+            script.play(act2);
+            Ok(())
         })?;
 
     intro.write_disk(
@@ -158,13 +160,22 @@ fn main() -> Result<(), IntroError> {
 }
 ```
 
-With the loop proposal from `.designs/intro-loop-goto.md`, the script closure becomes the only place where loop policy appears:
+`repeat_until(LoadComplete, ...)` is a post-check loop: it always plays one complete pass before checking the load result, and every loop body is a complete pass. A load that finishes before the loop starts, or during a pass, therefore switches only at a pass boundary. The loop owns the final load-result check, including the abort path on error, so no second `wait_loaded()` is needed. The author sees only whole resources; the façade allocates consecutive frame slots and emits ordinary 6502 for the loop.
+
+Build-time rules keep the script flat: `load` and `wait_loaded` are only legal at the top level, and repeats (`repeat_count`/`repeat_until`) must not be nested. A body may contain only playback and refresh steps. The façade returns `IntroError::InvalidScript` for violations, and the low-level emitter validator rejects the same shapes.
+
+Loop placement stays in the same script closure. Counted and condition loops are already scriptable with `repeat_count` / `repeat_until`; hand-written `Label`/`Goto` support from `.designs/intro-loop-goto.md` remains deferred:
 
 ```rust
 .script(|resources, script| {
-    let intro = resources.parts(&["act1"]);
-    let loop_part = resources.part("act2_loop");
-    script.stream_parts(&intro).play_loop(loop_part)
+    let loop_resource = resources.resource("act2_loop")?;
+    script.load(loop_resource);
+    script.wait_loaded();
+    script.play(loop_resource);
+    script.repeat_count(3, |body| {
+        body.play(loop_resource);
+    });
+    Ok(())
 })
 ```
 
@@ -172,14 +183,14 @@ With the loop proposal from `.designs/intro-loop-goto.md`, the script closure be
 
 | Current user-visible concern | Hidden by façade |
 |---|---|
-| `MasterPlanner::with_defaults`, `add_demo_resources`, `build` | `.demo(...)` and `script()` |
+| `MasterPlanner::with_defaults`, `add_demo_resource`, `build` | `.resource(...)` and `script()` |
 | `MasterPlannerConfig`, regions, slot count/size, interleave | defaults; `.planner_config(...)` only if needed |
-| `ResourceId = u8`, `plan.id(name)`, numeric literals | opaque `Part`/`Blob` handles |
-| `plan.frames(name)` | `Part` carries its hidden frame count |
-| Prefix filters `act1_p` / `act2_p` | `resources.parts(&["act1", ...])` |
-| `SequenceStep::{Load,WaitLoaded,StreamPart,Recycle,PlayFrames}` | `stream_parts(&parts)` / `play(part)` |
+| `ResourceId = u8`, `plan.id(name)`, numeric literals | opaque `FrameResource`/`Blob` handles |
+| `plan.frames(name)` | `FrameResource` carries its hidden frame count |
+| Slot-sized parts and prefix filters `act1_p` / `act2_p` | removed: one act is one resource/load range |
+| `SequenceStep::{Load,WaitLoaded,RepeatUntil,PlayFrames}` | `load`, `wait_loaded`, `play`, `repeat_until` statements written in `script()` |
 | `Sequence::init()` / `.end()` | added automatically |
-| `plan.allocate_slots(&sequence)` | automatic before emission |
+| Consecutive slot allocation for a multi-slot resource | automatic before emission |
 | `SequenceEmitter::emit` | internal |
 | `ApplicationBuilder`, four modules, constants loop, `add_engine()` | internal |
 | `engine_data` legacy placeholder | internal |
@@ -188,19 +199,19 @@ With the loop proposal from `.designs/intro-loop-goto.md`, the script closure be
 
 ## 6. Implementation sequence
 
-1. Extract the private helpers from `src/builder/src/applications/intro.rs:42-184` into `src/c64-encoder/src/intro/` without changing generated bytes.
-2. Add `IntroError` and replace all `.expect()` calls in that path with `Result` propagation.
-3. Add opaque `Part`/`Blob` handles and remove string-prefix discovery from the intro composition.
-4. Add `IntroBuild::report_markdown()` with `annotate_timing` enabled.
-5. Add `IntroBuild::write_disk()` preserving the raw-region-before-DOS-file order.
-6. Reduce `src/builder/src/main.rs` to the short example. Keep the current uncommitted intent of not adding extra PRGs unless `.extra_prg(...)` is used.
-7. Delete `src/builder/src/applications/intro.rs` once the façade is byte-for-byte equivalent, or leave a thin compatibility wrapper only if another caller exists.
-8. Update `.designs/scripted-sequence.md` integration section so its signatures match reality.
+1. Extract the private helpers from `src/builder/src/applications/intro.rs` into `src/c64-encoder/src/intro.rs` and return `IntroError` instead of panicking.
+2. Register each encoded act as one resource with one load range; remove slot-sized part names from the façade.
+3. Give the allocator the ability to reserve consecutive slots for one resource while keeping the 4 KiB slot layout internal.
+4. Use a borrowing script builder so the author writes `load`, `play`, and `repeat_until` as ordinary statements.
+5. Add `IntroBuild::report_markdown()`, `plan_hash()`, and `write_disk()` with raw regions mastered before DOS files.
+6. Keep extra PRGs explicit via `.extra_prg(...)`; do not add any implicitly.
+7. Update `.designs/scripted-sequence.md` and the builder example to match the façade.
 
 ## 7. Validation and tests
 
-- A regression test asserts that the façade produces the same PRG bytes and `plan_hash()` as the current pipeline for the same act inputs.
-- Tests for unknown resource names, duplicate names, missing parts, invalid script order, unbalanced load/wait, program-size limit, and disk write errors all return `IntroError` instead of panicking.
+- A test asserts that each registered act becomes one resource and one 7-byte resource-table row, even when its frames need several consecutive slots.
+- A test asserts the authored sequence uses `load`, `play`, and `repeat_until(LoadComplete, play)` rather than an opaque stream primitive.
+- Tests for unknown resource names, duplicate names, invalid script order, unbalanced load/wait, program-size limit, and disk write errors all return `IntroError` instead of panicking.
 - A compile test keeps the example file short: no `MasterPlanner`, `ResourceId`, `SequenceStep`, `ApplicationBuilder`, or `ProgramGenerator` imports.
 - A disk test verifies mastered ranges are written before DOS files and that `LOAD"INTRO",8,1` + `RUN` still works from `mk.sh`.
 - Full no-warp VICE proof through the real launcher path remains the final acceptance gate; do not push.
@@ -211,3 +222,5 @@ With the loop proposal from `.designs/intro-loop-goto.md`, the script closure be
 - No `ResourceKind`; resource names remain build-time only.
 - No change to the regular loader, CIA2 ownership, raster IRQ hook, or memory map.
 - No automatic decision about which extra PRGs belong on the disk; that stays explicit via `.extra_prg(...)`.
+- No author-facing `stream_parts(...)`, `stream(...)`, `part(...)`, or `parts(...)` helpers: they hide when loads start, what replays during them, and where loops belong. The author writes those steps in `script()`.
+- The low-level `sequence` API keeps `StreamPart` as an advanced primitive; the façade does not use it.

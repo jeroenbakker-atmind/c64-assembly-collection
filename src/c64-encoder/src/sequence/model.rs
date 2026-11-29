@@ -4,7 +4,8 @@ use super::resources::ResourceId;
 pub enum Condition {
     MusicBefore(u8),
     DiskTurned,
-    /// Z=1 once the current `Load` has completed.
+    /// Z=1 once the current `Load` has completed. `RepeatUntil` with this
+    /// condition is a post-check loop: one body pass always runs first.
     LoadComplete,
 }
 
