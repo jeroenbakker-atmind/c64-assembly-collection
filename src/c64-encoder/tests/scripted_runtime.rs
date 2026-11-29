@@ -4,13 +4,16 @@ use c64_assembler::{
     validator::{AssemblerResult, Validator},
     Instructions,
 };
-use c64_encoder::command::{
-    modules::{
-        dummy_resource_table_module, BankBuilder, ConditionBuilder, EngineBuilder, FramePlayBuilder, Irq,
-        LoaderBackend, LoaderBuilder, LoaderRegularBuilder, RefreshBuilder, RefreshWaitN, RegularLoaderBackend,
-        ResourceBuilder, StubLoaderBackend,
+use c64_encoder::{
+    command::{
+        modules::{
+            dummy_resource_table_module, BankBuilder, ConditionBuilder, EngineBuilder, FramePlayBuilder, Irq,
+            LoaderBackend, LoaderBuilder, LoaderRegularBuilder, RefreshBuilder, RefreshWaitN, RegularLoaderBackend,
+            ResourceBuilder, StubLoaderBackend,
+        },
+        DecoderModule,
     },
-    DecoderModule,
+    sequence::{MasterPlanner, Sequence, SequenceEmitter},
 };
 use mos6502::{
     cpu::CPU,
@@ -288,6 +291,79 @@ fn loader_completes_after_frames_have_played() -> AssemblerResult<()> {
     assert_eq!(cpu.memory.get_byte(STUB_COUNTER), 2);
     assert_eq!(cpu.memory.get_byte(RESOURCE_DEST_1), 0xDD);
     assert_eq!(cpu.memory.get_byte(RESOURCE_DEST_1 + 1), 0xEE);
+    Ok(())
+}
+
+#[test]
+fn stream_part_replay_advances_the_frame_pointer() -> AssemblerResult<()> {
+    let mut planner = MasterPlanner::with_defaults().unwrap();
+    planner.add_frame_resource("p0", 1, 1, 40, vec![0xAA; 4096]).unwrap();
+    planner.add_frame_resource("p1", 1, 41, 80, vec![0xBB; 2048]).unwrap();
+    let plan = planner.build().unwrap();
+    let sequence = Sequence::new("stream_case")
+        .init()
+        .stream_part(plan.id("p1"), plan.id("p0"), 10)
+        .end();
+    let stream = SequenceEmitter::new(&plan)
+        .emit(&sequence)
+        .expect("valid stream sequence");
+
+    let main = InstructionBuilder::default()
+        .jsr_addr("stream_case")
+        .raw(&[0xFF])
+        .build();
+    let frame_process = InstructionBuilder::default()
+        .label("engine__frame__process")
+        .inc_addr("FRAME_TEST_COUNTER")
+        .inc_addr("CURRENT_PTR")
+        .rts()
+        .build();
+    let condition = InstructionBuilder::default()
+        .label("engine__condition__load_complete")
+        .inc_addr("CHECK_COUNTER")
+        .lda_addr("CHECK_COUNTER")
+        .cmp_imm(3)
+        .rts()
+        .build();
+    let stubs = InstructionBuilder::default()
+        .label("engine__init")
+        .rts()
+        .label("engine__loader__init")
+        .rts()
+        .label("engine__condition__init")
+        .rts()
+        .label("engine__loader__start")
+        .rts()
+        .label("engine__loader__wait_loaded")
+        .rts()
+        .label("engine__loader__deinit")
+        .rts()
+        .label("engine__deinit")
+        .rts()
+        .build();
+
+    let application = ApplicationBuilder::default()
+        .define_address("CURRENT_PTR", 0xFE)
+        .define_address("FRAME_TEST_COUNTER", STUB_COUNTER)
+        .define_address("CHECK_COUNTER", STUB_COUNTER + 1)
+        .add_resource_addresses()
+        .add_frame_play_addresses()
+        .module(ModuleBuilder::default().instructions(main).build())
+        .module(ModuleBuilder::default().instructions(stream).build())
+        .module(ModuleBuilder::default().instructions(frame_process).build())
+        .module(ModuleBuilder::default().instructions(condition).build())
+        .module(ModuleBuilder::default().instructions(stubs).build())
+        .module(resource_table_module())
+        .module(c64_encoder::command::modules::Resource::module())
+        .module(c64_encoder::command::modules::FramePlay::module())
+        .build()?;
+    application.validate()?;
+    let mut cpu = run_program(application)?;
+
+    assert_eq!(cpu.memory.get_byte(STUB_COUNTER), 2);
+    assert_eq!(cpu.memory.get_byte(STUB_COUNTER + 1), 3);
+    assert_eq!(cpu.memory.get_byte(0xFE), (RESOURCE_DEST_0 + 2) as u8);
+    assert_eq!(cpu.memory.get_byte(0xFF), (RESOURCE_DEST_0 >> 8) as u8);
     Ok(())
 }
 

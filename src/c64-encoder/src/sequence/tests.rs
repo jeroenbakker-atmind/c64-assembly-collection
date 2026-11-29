@@ -231,7 +231,12 @@ fn stream_part_emits_load_replay_loop_and_wait() {
     assert!(text.contains("seq_stream_0:"));
     assert!(text.contains("    jsr engine__condition__load_complete"));
     assert!(text.contains("    beq seq_stream_0_done"));
-    assert!(text.contains("    jsr engine__resource__use"));
+    assert_eq!(text.matches("    jsr engine__resource__use").count(), 1);
+    let resource_use_index = text.find("    jsr engine__resource__use").unwrap();
+    let loop_index = text.find("seq_stream_0:").unwrap();
+    let condition_index = text.find("    jsr engine__condition__load_complete").unwrap();
+    assert!(resource_use_index < loop_index);
+    assert!(resource_use_index < condition_index);
     assert!(text.contains("    sta SEQUENCE_REMAINING_LO"));
     assert!(text.contains("    sta SEQUENCE_REMAINING_HI"));
     assert!(text.contains(
@@ -250,8 +255,8 @@ fn stream_part_emits_load_replay_loop_and_wait() {
             "engine__loader__init",
             "engine__condition__init",
             "engine__loader__start",
-            "engine__condition__load_complete",
             "engine__resource__use",
+            "engine__condition__load_complete",
             "engine__frame__play_n",
             "engine__loader__wait_loaded",
             "engine__loader__deinit",

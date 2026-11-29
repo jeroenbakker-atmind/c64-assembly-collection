@@ -129,6 +129,14 @@ impl<'a> SequenceEmitter<'a> {
                     let label = self.unique_label("stream");
                     let done_label = format!("{label}_done");
                     builder.lda_imm(*next).jsr_addr("engine__loader__start");
+                    // Point CURRENT_PTR at the replayed resource once, then let
+                    // each PlayFrames(1) advance it. Repeating resource__use
+                    // inside the loop would rewind to frame 0 every time.
+                    builder
+                        .lda_imm(*previous)
+                        .ldx_imm(0)
+                        .ldy_imm(0)
+                        .jsr_addr("engine__resource__use");
                     builder
                         .lda_imm(*frames as u8)
                         .sta_addr("SEQUENCE_REMAINING_LO")
@@ -145,10 +153,6 @@ impl<'a> SequenceEmitter<'a> {
                     // Replay one frame at a time so load completion is observed
                     // at the next frame boundary instead of after a whole part.
                     builder
-                        .lda_imm(*previous)
-                        .ldx_imm(0)
-                        .ldy_imm(0)
-                        .jsr_addr("engine__resource__use")
                         .lda_imm(1)
                         .ldx_imm(0)
                         .jsr_addr("engine__frame__play_n")
@@ -262,6 +266,13 @@ impl<'a> SequenceEmitter<'a> {
                     let done_label = format!("{label}_done");
                     lines.push(format!("    lda #{next}"));
                     lines.push("    jsr engine__loader__start".to_string());
+                    // Point CURRENT_PTR at the replayed resource once, then let
+                    // each PlayFrames(1) advance it. Repeating resource__use
+                    // inside the loop would rewind to frame 0 every time.
+                    lines.push(format!("    lda #{previous}"));
+                    lines.push("    ldx #$00".to_string());
+                    lines.push("    ldy #$00".to_string());
+                    lines.push("    jsr engine__resource__use".to_string());
                     lines.push(format!("    lda #<{frames}"));
                     lines.push("    sta SEQUENCE_REMAINING_LO".to_string());
                     lines.push(format!("    lda #>{frames}"));
@@ -273,10 +284,6 @@ impl<'a> SequenceEmitter<'a> {
                     lines.push(format!("    beq {done_label}"));
                     lines.push("    jsr engine__condition__load_complete".to_string());
                     lines.push(format!("    beq {done_label}"));
-                    lines.push(format!("    lda #{previous}"));
-                    lines.push("    ldx #$00".to_string());
-                    lines.push("    ldy #$00".to_string());
-                    lines.push("    jsr engine__resource__use".to_string());
                     lines.push("    lda #$01".to_string());
                     lines.push("    ldx #$00".to_string());
                     lines.push("    jsr engine__frame__play_n".to_string());
