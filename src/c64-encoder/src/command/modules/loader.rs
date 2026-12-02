@@ -27,6 +27,7 @@ impl LoaderBuilder for ApplicationBuilder {
             .define_address("LOADER_REMAINING", 0x84)
             .define_address("LOADER_ERROR", 0x86)
             .define_address("LOADER_STUB_SRC", 0x8C)
+            .define_address("LOADER_UNTHROTTLED", 0x3E3F)
     }
 }
 
@@ -64,6 +65,7 @@ impl DecoderModule for Loader {
                             .sta_addr("LOADER_ERROR")
                             .sta_addr("LOADER_STUB_SRC")
                             .sta_addr_offs("LOADER_STUB_SRC", 1)
+                            .sta_addr("LOADER_UNTHROTTLED")
                             .jsr_addr("engine__loader__backend__init")
                             .rts()
                             .build(),
@@ -141,11 +143,15 @@ impl DecoderModule for Loader {
                         "Spin until the in-flight load reaches a terminal state.",
                         "",
                         "This only polls the status byte; it never clears a latch or re-arms a load.",
+                        "While it waits, nothing is being decoded, so the loader runs at full speed:",
+                        "there is no playback to protect and a throttled load would only hurt startup.",
                         "Returns C=0 on success and C=1 when DONE|ERROR was observed. The emitter",
                         "branches the failure case to its abort block instead of playing partial data.",
                     ])
                     .instructions(
                         InstructionBuilder::default()
+                            .lda_imm(1)
+                            .sta_addr("LOADER_UNTHROTTLED")
                             .label("engine__loader__wait_loaded__next")
                             .lda_addr("LOADER_STATUS")
                             .and_imm(LOADER_STATUS_DONE)
@@ -153,9 +159,13 @@ impl DecoderModule for Loader {
                             .lda_addr("LOADER_STATUS")
                             .and_imm(LOADER_STATUS_ERROR)
                             .bne_addr("engine__loader__wait_loaded__error")
+                            .lda_imm(0)
+                            .sta_addr("LOADER_UNTHROTTLED")
                             .clc()
                             .rts()
                             .label("engine__loader__wait_loaded__error")
+                            .lda_imm(0)
+                            .sta_addr("LOADER_UNTHROTTLED")
                             .sec()
                             .rts()
                             .build(),
@@ -173,6 +183,7 @@ impl DecoderModule for Loader {
                             .sta_addr("LOADER_STATUS")
                             .sta_addr("LOADER_REMAINING")
                             .sta_addr_offs("LOADER_REMAINING", 1)
+                            .sta_addr("LOADER_UNTHROTTLED")
                             .lda_imm(LOADER_STATUS_DONE)
                             .sta_addr("LOADER_STATUS")
                             .rts()

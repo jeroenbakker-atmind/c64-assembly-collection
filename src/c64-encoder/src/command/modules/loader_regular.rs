@@ -22,6 +22,13 @@ const IEC_ERROR: u8 = 0b0000_1000;
 const IEC_RELEASE_ATN: u8 = 0b0001_0000;
 const IEC_RELEASE_ALL: u8 = 0b0010_0000;
 
+/// State that receives one complete sector byte per Timer A NMI.
+///
+/// This is the only long phase: a receive polls the drive's bit clock, so it can
+/// occupy the CPU for milliseconds. The per-refresh loader budget gates this
+/// state and lets every command/send phase run at the normal NMI cadence.
+pub const LOADER_IEC_STATE_RECV: u8 = 13;
+
 /// CIA2 port output bits. The serial drivers invert the line: writing a one
 /// asserts (pulls low) the bus line, while writing a zero releases it.
 const OUT_ATN: u8 = 0b0000_1000;
@@ -212,7 +219,7 @@ impl LoaderBackend for RegularLoaderBackend {
                             .jsr_addr("engine__loader__regular__turnaround_phase")
                             .rts()
                             .label("engine__loader__backend__regular__not_turnaround")
-                            .cmp_imm(13)
+                            .cmp_imm(LOADER_IEC_STATE_RECV)
                             .bne_addr("engine__loader__backend__regular__send_phase")
                             .jsr_addr("engine__loader__regular__recv_phase")
                             .rts()
@@ -481,7 +488,7 @@ impl LoaderBackend for RegularLoaderBackend {
                     .doc(&["Start a new receive byte with EOI detection enabled."])
                     .instructions(
                         InstructionBuilder::default()
-                            .lda_imm(13)
+                            .lda_imm(LOADER_IEC_STATE_RECV)
                             .sta_addr("LOADER_IEC_STATE")
                             .lda_imm(0)
                             .sta_addr("LOADER_IEC_PHASE")

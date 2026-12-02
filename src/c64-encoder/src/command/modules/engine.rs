@@ -163,6 +163,9 @@ impl DecoderModule for Engine {
             .function(function!(
             name="engine__frame__process"
             instructions!(
+                "Reset the border before decoding so interrupt colors appear as bands."
+                lda #$0
+                sta VIC2_BORDER_COLOR
                 jsr engine__commands_left__init
                 lda #$2
                 jsr engine__current_ptr__advance

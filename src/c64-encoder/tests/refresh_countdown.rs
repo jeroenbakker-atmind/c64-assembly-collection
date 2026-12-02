@@ -96,12 +96,12 @@ fn wait_records_late_frame_when_budget_is_exhausted() -> AssemblerResult<()> {
     cpu.memory.set_bytes(PROGRAM_ADDRESS, &program[2..]);
     let base = PROGRAM_ADDRESS + 3 + 1;
     cpu.memory.set_byte(base, 0);
+    cpu.memory.set_byte(0x3E39, 0);
     cpu.registers.program_counter = PROGRAM_ADDRESS;
     cpu.run();
 
     assert_eq!(4, cpu.memory.get_byte(base));
-    assert_eq!(1, cpu.memory.get_byte(base + 1));
-    assert_eq!(0, cpu.memory.get_byte(base + 2));
+    assert_eq!(1, cpu.memory.get_byte(0x3E39));
     Ok(())
 }
 
@@ -140,10 +140,21 @@ fn engine_uses_irq_countdown_instead_of_vblank_polling() -> AssemblerResult<()> 
     assert!(source.contains("  jsr engine__refresh__on_refresh"));
     assert!(source.contains("  lda #$FF\n  sta VIC2_IRQ_STATUS"));
     assert!(source.contains("  lda #$01\n  sta VIC2_IRQ_ENABLE"));
-    assert!(source.contains("  lda VIC2_IRQ_STATUS\n  and #$01\n  beq engine__irq__handler__clear_latches"));
+    assert!(source.contains("  lda VIC2_IRQ_STATUS\n  and #$01\n  beq engine__irq__handler__other_source"));
     assert!(source
         .contains("  lda engine__refresh__remaining\n  bne engine__refresh__wait__poll\n  inc REFRESH_LATE_FRAMES"));
-    assert!(source.contains("  inc REFRESH_STOLEN_REFRESHES\n  jsr engine__refresh__on_refresh"));
+    assert!(source.contains(
+        "  inc REFRESH_STOLEN_REFRESHES\n  lda #$0A\n  sta VIC2_BORDER_COLOR\n  jsr engine__refresh__on_refresh"
+    ));
+    assert!(source.contains("  lda #$07\n  sta VIC2_BORDER_COLOR\n  jsr engine__refresh__on_refresh"));
+    assert!(source.contains("  lda #$02\n  sta VIC2_BORDER_COLOR\n  jsr engine__loader__on_irq"));
+    assert!(source.contains("  lda #$00\n  sta VIC2_BORDER_COLOR"));
+    assert!(source.contains("  lda #$02\n  sta LOADER_PHASES_LEFT"));
+    assert!(source.contains("  lda LOADER_PAUSED"));
+    assert!(source.contains("  beq engine__refresh__on_refresh__resume_done"));
+    assert!(source.contains("  lda ENGINE_NMI_ACTIVE\n  bne engine__refresh__on_refresh__resume_done"));
+    assert!(source.contains("  lda #$32\n  sta CIA2_TIMER_A_LO"));
+    assert!(source.contains("  lda #$01\n  sta CIA2_TIMER_A_CONTROL"));
     assert!(source.contains("  jmp C64_IRQ_EPLOGUE"));
     assert_eq!(source.matches("  jsr engine__refresh__wait").count(), 2);
     assert!(source.contains("engine__refresh__wait_n:"));

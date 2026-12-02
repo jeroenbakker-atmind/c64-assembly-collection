@@ -560,6 +560,10 @@ Blackboard RAM (kept out of KERNAL/BASIC zero page because those routines still 
 | `$3E39` | `REFRESH_LATE_FRAMES` | Observability counter for frames that exhaust the refresh budget. |
 | `$3E3A` | `REFRESH_STOLEN_REFRESHES` | Observability counter for refreshes serviced from the NMI path. |
 | `$3E3B` | `SEQUENCE_LOAD_DONE` | Latched load completion; switches only at the next replay pass boundary. |
+| `$3E3C` | `LOADER_PHASES_LEFT` | Receive phases still allowed in the current refresh. |
+| `$3E3D` | `LOADER_PHASE_SKIPS` | Observability counter for receives deferred by the refresh budget. |
+| `$3E3E` | `LOADER_PAUSED` | Set when budget exhaustion stopped the loader; the next raster refresh resumes it. |
+| `$3E3F` | `LOADER_UNTHROTTLED` | Blocking `wait_loaded` bypasses the receive budget while no playback is running. |
 
 There is no `SEQUENCE_PTR`, no interpreter loop state, and no loop stack. In particular, `$87` is ordinary scratch; no `LOADER_WAIT_REQUIRED` latch exists at runtime.
 

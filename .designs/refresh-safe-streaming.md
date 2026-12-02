@@ -101,6 +101,17 @@ Two runtime counters are initialized by `engine__init` and readable by VICE/test
 - `REFRESH_LATE_FRAMES` (`$3E39`): incremented at the top of `engine__refresh__wait` when `engine__refresh__remaining` is already 0. This counts frames whose decode consumed the whole four-refresh budget, which is exactly the case where loader NMI overhead lowered effective fps.
 - `REFRESH_STOLEN_REFRESHES` (`$3E3A`): incremented on the cooperative NMI path at `irq.rs:63-72` when a pending VIC raster latch is serviced there. A nonzero value means the maskable raster IRQ was postponed by loader NMIs.
 
+The implemented budget adds three nearby state bytes and a bypass:
+
+- `LOADER_PHASES_LEFT` (`$3E3C`): receive phases still allowed in the current refresh.
+- `LOADER_PHASE_SKIPS` (`$3E3D`): receives deferred because the budget was already spent.
+- `LOADER_PAUSED` (`$3E3E`): set when budget exhaustion stops the loader timers; the next raster refresh restarts Timer A.
+- `LOADER_UNTHROTTLED` (`$3E3F`): set by blocking `wait_loaded`, so a cold-start load bypasses the receive budget while no playback is running.
+
+Only `LOADER_IEC_STATE_RECV` consumes the budget. Command and send phases run unbounded because their timeout loops count NMI phases; throttling them would stretch a single timeout from milliseconds to seconds. `LOADER_PHASES_PER_REFRESH` is 2: four receives can occupy a whole refresh once the drive's bit clock is included, so two is the first value that leaves measurable decode time.
+
+Both handlers write sticky border colors at each decision point: black for decode, yellow for raster work, light blue for another VIC source, light red for raster work stolen by an NMI, purple for NMI entry, red for a loader phase, green for a refused receive, orange for the Timer B handoff, brown for a nested NMI, and medium grey for an idle NMI. The border is reset to black at the start of each decoded frame, so the bands remain visible without becoming permanent state.
+
 `SEQUENCE_REMAINING_LO/HI` (`$3E37/$3E38`) hold the 16-bit replay budget used by the per-frame `StreamPart` loop. `SEQUENCE_LOAD_DONE` (`$3E3B`) latches completion so the switch happens only at a pass boundary.
 
 Do **not** add debt/catch-up logic: it would make frame times uneven and conflict with the agreed saturating countdown design. These counters are for observability and build/test thresholds only.
@@ -142,10 +153,11 @@ In `SequenceEmitter::validate` (`emit.rs:293-404`):
    - loader ERROR: abort path runs, no frame is played from the failed resource;
    - `engine__refresh__late_frames` and `stolen_refreshes` counters behave as specified.
 3. `cargo run --quiet --bin builder` output contains the timing table with a `Boot` row and non-placeholder margins for streamed parts.
-4. Full VICE verification without `-warp`, launched through the real `mk.sh` path, with no remote-monitor polling during loading. Confirm:
+4. Full VICE verification without `-warp`, launched through the real `mk.sh` path. Take one timing sample per fresh launch; the monitor may save a screenshot with `screenshot "<file>" 2` and resume with `x`, but paused time must not be used as timing proof. Confirm:
    - animation advances while each non-first part loads;
    - no `LOADING` state remains;
    - deinit restores `$D018=$15` and the BASIC prompt;
+   - border bands show decode, raster, loader, and budget-skip states;
    - screenshot crops still match `resources/render/001/...` at representative frames.
 5. Commit only after that no-warp launcher proof passes. Do not push.
 
@@ -156,7 +168,7 @@ Do not revisit previously reverted or prohibited experiments as part of this wor
 - swapping `$80`/`$40` input masks, changing the `$C7` base port, asserting EOI at send `phase0`, ATN-first handoff, or adding an extra post-ACK pulse;
 - re-arming Timer A before the owner `RTI`, or changing Timer A/B latches to `$14`/40;
 - stable-read double `cmp CIA2_DATA_PORT`, or `ASL VIC2_IRQ_STATUS`;
-- polling the VICE remote monitor during loading (it halts the CPU and falsely reproduces the hang).
+- leaving the VICE remote monitor paused during loading, or polling repeatedly without resuming (it halts the CPU and distorts timing). One screenshot-and-resume sample is fine for visual inspection; timing runs should take a single sample per launch.
 
 A future faster backend can hide behind the same `LoaderBackend` contract, but it is out of scope here.
 

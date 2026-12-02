@@ -3,10 +3,32 @@ use c64_assembler::{
     Module,
 };
 
+use super::loader_regular::IEC_TIMER_LATCH_LO;
 use crate::command::DecoderModule;
 
 /// Number of vertical refreshes per encoded frame: the authored 50/4 = 12.5 fps.
 pub const REFRESHES_PER_FRAME: u8 = 4;
+
+/// Maximum sector bytes that may be received between two raster refreshes.
+///
+/// Only `LOADER_IEC_STATE_RECV` is counted. Each receive is a complete IEC byte
+/// handshake, so stopping between bytes is safe: the bus state lives in
+/// `LOADER_IEC_*` and the drive waits for the host. When the budget is spent the
+/// loader pauses its timers and yields the rest of the refresh interval to frame
+/// decoding and future music IRQ work. The raster IRQ resets the budget and
+/// resumes the loader at the next refresh boundary.
+///
+/// Command and send phases are deliberately not budgeted. They are short, but
+/// their wait loops count NMI phases, so throttling them would turn a 255-phase
+/// timeout into seconds instead of milliseconds.
+///
+/// This is deliberately a small number: the point is to cap the loader's share
+/// of the CPU, not to maximise transfer speed. A larger value shortens a load
+/// but increases the chance of a visible stutter. Four receives can consume the
+/// whole refresh interval once the drive's bit clock is included, so two is the
+/// first value that leaves measurable decode time; the pass-boundary loop hides
+/// the slower background transfer by replaying the previous act.
+pub const LOADER_PHASES_PER_REFRESH: u8 = 2;
 
 pub trait RefreshBuilder {
     fn add_refresh_addresses(&mut self) -> &mut Self;
@@ -19,11 +41,16 @@ impl RefreshBuilder for ApplicationBuilder {
             .define_address("C64_IRQ_EPLOGUE", 0xEA81)
             .define_address("CIA1_IRQ_CONTROL", 0xDC0D)
             .define_address("CIA2_IRQ_CONTROL", 0xDD0D)
+            .define_address("CIA2_TIMER_A_LO", 0xDD04)
+            .define_address("CIA2_TIMER_A_HI", 0xDD05)
             .define_address("ENGINE_NMI_ACTIVE", 0x3E31)
             .define_address("ENGINE_NMI_TIMER_B_PENDING", 0x3E34)
             .define_address("REFRESH_WAIT_COUNT", 0x3E2F)
             .define_address("REFRESH_LATE_FRAMES", 0x3E39)
             .define_address("REFRESH_STOLEN_REFRESHES", 0x3E3A)
+            .define_address("LOADER_PHASES_LEFT", 0x3E3C)
+            .define_address("LOADER_PHASE_SKIPS", 0x3E3D)
+            .define_address("LOADER_PAUSED", 0x3E3E)
     }
 }
 
@@ -38,12 +65,6 @@ impl DecoderModule for Refresh {
                     .label("engine__refresh__remaining")
                     .comment("Refreshes still owed to the current frame; 0 means the interval completed.")
                     .raw(&[REFRESHES_PER_FRAME])
-                    .label("REFRESH_LATE_FRAMES")
-                    .comment("Frames whose decode consumed the whole four-refresh budget.")
-                    .raw(&[0])
-                    .label("REFRESH_STOLEN_REFRESHES")
-                    .comment("Raster refreshes serviced from the loader NMI instead of the raster IRQ.")
-                    .raw(&[0])
                     .label("engine__refresh__irq_vector_save")
                     .comment("Original KERNAL IRQ vector, restored on deinit.")
                     .raw(&[0x00; 2])
@@ -59,10 +80,34 @@ impl DecoderModule for Refresh {
                         "Subtract one refresh from the countdown, saturating at zero.",
                         "",
                         "The ISR calls this as a subroutine so the countdown can be tested",
-                        "without IRQ support in the 6502 emulator.",
+                        "without IRQ support in the 6502 emulator. It also opens a new loader",
+                        "budget at every refresh boundary and resumes a loader that paused",
+                        "when the previous budget was spent.",
                     ])
                     .instructions(
                         InstructionBuilder::default()
+                            .lda_imm(LOADER_PHASES_PER_REFRESH)
+                            .sta_addr("LOADER_PHASES_LEFT")
+                            .lda_addr("LOADER_PAUSED")
+                            .beq_addr("engine__refresh__on_refresh__resume_done")
+                            .comment("Resume only from the maskable raster IRQ, never re-entrantly from an NMI.")
+                            .lda_addr("ENGINE_NMI_ACTIVE")
+                            .bne_addr("engine__refresh__on_refresh__resume_done")
+                            .lda_imm(0)
+                            .sta_addr("LOADER_PAUSED")
+                            .sta_addr("ENGINE_NMI_TIMER_B_PENDING")
+                            .sta_addr("CIA2_TIMER_B_CONTROL")
+                            .lda_imm(IEC_TIMER_LATCH_LO)
+                            .sta_addr("CIA2_TIMER_A_LO")
+                            .lda_imm(0)
+                            .sta_addr("CIA2_TIMER_A_HI")
+                            .comment("Acknowledge stale timer flags, then start Timer A for the next phase.")
+                            .lda_addr("CIA2_IRQ_CONTROL")
+                            .lda_imm(0b1000_0001)
+                            .sta_addr("CIA2_IRQ_CONTROL")
+                            .lda_imm(0b0000_0001)
+                            .sta_addr("CIA2_TIMER_A_CONTROL")
+                            .label("engine__refresh__on_refresh__resume_done")
                             .lda_addr("engine__refresh__remaining")
                             .beq_addr("engine__refresh__on_refresh__done")
                             .comment("Never wrap 0 to 255: that would stall for 255 refreshes.")
@@ -141,6 +186,10 @@ impl DecoderModule for Refresh {
                             .sta_addr("ENGINE_NMI_TIMER_B_PENDING")
                             .sta_addr("REFRESH_LATE_FRAMES")
                             .sta_addr("REFRESH_STOLEN_REFRESHES")
+                            .sta_addr("LOADER_PHASE_SKIPS")
+                            .sta_addr("LOADER_PAUSED")
+                            .lda_imm(LOADER_PHASES_PER_REFRESH)
+                            .sta_addr("LOADER_PHASES_LEFT")
                             .comment("CIA2 Timer A is an NMI source; install its vector separately.")
                             .lda_addr("C64_NMI_VECTOR")
                             .sta_addr("engine__refresh__nmi_vector_save")
