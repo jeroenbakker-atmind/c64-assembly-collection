@@ -8,7 +8,7 @@ use super::{LoaderBackend, LOADER_STATUS_DONE};
 /// Deterministic backend used by CPU tests.
 ///
 /// It reads a preloaded image from `LOADER_STUB_SRC` and copies the exact
-/// payload size in one `on_irq` call. It exposes the same backend hooks as the
+/// payload size in one `step` call. It exposes the same backend hooks as the
 /// regular host-side IEC backend, so the shared loader contract is identical.
 pub struct StubLoaderBackend {}
 
@@ -32,7 +32,7 @@ impl LoaderBackend for StubLoaderBackend {
             )
             .function(
                 FunctionBuilder::default()
-                    .name("engine__loader__backend__on_irq")
+                    .name("engine__loader__backend__step")
                     .doc(&["Copy the preloaded image to the resource destination."])
                     .instructions(
                         InstructionBuilder::default()

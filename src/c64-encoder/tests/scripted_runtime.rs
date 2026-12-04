@@ -19,7 +19,7 @@ use mos6502::{
     cpu::CPU,
     instruction::Nmos6502,
     memory::{Bus, Memory},
-    registers::Status,
+    registers::{StackPointer, Status},
 };
 
 const PROGRAM_ADDRESS: u16 = 0x0800;
@@ -39,11 +39,7 @@ const LOADER_IEC_SECTOR: u16 = 0x3E27;
 const LOADER_IEC_TENS: u16 = 0x3E2A;
 const LOADER_IEC_MODULUS: u16 = 0x3E2C;
 const LOADER_IEC_POSITION: u16 = 0x3E35;
-const ENGINE_NMI_TIMER_B_PENDING: u16 = 0x3E34;
 const SEQUENCE_LOAD_DONE: u16 = 0x3E3B;
-const NMI_FRAME_A: u8 = 0xC3;
-const NMI_FRAME_X: u8 = 0xA7;
-const NMI_FRAME_Y: u8 = 0x5E;
 
 #[derive(Clone, Debug, Default)]
 struct IcrBus {
@@ -67,18 +63,6 @@ impl Bus for IcrBus {
         }
         self.memory.set_byte(address, value);
     }
-}
-
-/// Seed the emulator's RTI frame at `$01F7..$01F9` (status/PC).
-///
-/// The KERNAL NMI entry at `$FE43` is only `SEI; JMP ($0318)`, so the engine
-/// handler owns the A/X/Y frame. Callers set those registers on the CPU before
-/// running, with SP left at `$F6`; the handler restores them and RTI leaves SP
-/// at `$F9`.
-fn seed_interrupt_frame(bus: &mut IcrBus, stop_address: u16) {
-    bus.memory.set_byte(0x01F7, 0x20);
-    bus.memory.set_byte(0x01F8, stop_address as u8);
-    bus.memory.set_byte(0x01F9, (stop_address >> 8) as u8);
 }
 
 fn resource_table() -> Vec<u8> {
@@ -143,7 +127,7 @@ fn loader_play_application(complete_load: bool) -> AssemblerResult<c64_assembler
         .ldx_imm(0)
         .jsr_addr("engine__frame__play_n");
     if complete_load {
-        main.jsr_addr("engine__loader__on_irq")
+        main.jsr_addr("engine__loader__step")
             .jsr_addr("engine__loader__wait_loaded");
     }
     let main = main.raw(&[0xFF]).build();
@@ -228,11 +212,11 @@ fn resource_lookups_expose_physical_location() -> AssemblerResult<()> {
 }
 
 #[test]
-fn loader_start_on_irq_and_wait_copies_exact_payload() -> AssemblerResult<()> {
+fn loader_start_step_and_wait_copies_exact_payload() -> AssemblerResult<()> {
     let stub = InstructionBuilder::default()
         .lda_imm(1)
         .jsr_addr("engine__loader__start")
-        .jsr_addr("engine__loader__on_irq")
+        .jsr_addr("engine__loader__step")
         .jsr_addr("engine__loader__wait_loaded")
         .raw(&[0xFF])
         .build();
@@ -829,11 +813,9 @@ fn engine_init_maps_the_custom_charset_in_vic_bank_zero() -> AssemblerResult<()>
 }
 
 #[test]
-fn regular_timer_mask_is_set_on_enable_and_cleared_on_disable() -> AssemblerResult<()> {
+fn regular_loader_stops_and_masks_cia2_timers_instead_of_arming_them() -> AssemblerResult<()> {
     let main = InstructionBuilder::default()
-        .jsr_addr("engine__loader__regular__enable_timer")
         .jsr_addr("engine__loader__regular__disable_timer")
-        .jsr_addr("engine__loader__regular__enable_timer")
         .raw(&[0xFF])
         .build();
     let application = ApplicationBuilder::default()
@@ -857,11 +839,8 @@ fn regular_timer_mask_is_set_on_enable_and_cleared_on_disable() -> AssemblerResu
     cpu.registers.program_counter = PROGRAM_ADDRESS;
     cpu.run();
 
-    assert_eq!(cpu.memory.irq_control_writes, vec![0x81, 0x03, 0x81]);
-    assert_eq!(
-        cpu.memory.timer_control_writes,
-        vec![0x00, 0x01, 0x00, 0x00, 0x00, 0x01]
-    );
+    assert_eq!(cpu.memory.irq_control_writes, vec![0x03]);
+    assert_eq!(cpu.memory.timer_control_writes, vec![0x00, 0x00]);
     Ok(())
 }
 
@@ -902,495 +881,137 @@ fn regular_loader_uses_the_kernal_bank_zero_base_on_port_writes() -> AssemblerRe
 }
 
 #[test]
-fn nmi_handler_saves_its_own_frame_and_a_timer_b_handoff_flag() -> AssemblerResult<()> {
-    let hooks = InstructionBuilder::default()
-        .label("engine__loader__on_irq")
-        .rts()
-        .label("engine__refresh__on_refresh")
-        .rts()
-        .build();
-    let application = ApplicationBuilder::default()
-        .define_address("CIA2_IRQ_CONTROL", CIA2_IRQ_CONTROL)
-        .define_address("CIA2_TIMER_A_CONTROL", CIA2_TIMER_A_CONTROL)
-        .define_address("CIA2_TIMER_A_LO", 0xDD04)
-        .define_address("CIA2_TIMER_A_HI", 0xDD05)
-        .define_address("CIA2_TIMER_B_CONTROL", 0xDD0F)
-        .define_address("CIA2_TIMER_B_LO", 0xDD06)
-        .define_address("CIA2_TIMER_B_HI", 0xDD07)
-        .define_address("ENGINE_NMI_ACTIVE", 0x3E31)
-        .define_address("ENGINE_NMI_TIMER_B_PENDING", ENGINE_NMI_TIMER_B_PENDING)
-        .define_address("REFRESH_STOLEN_REFRESHES", 0x3E3A)
-        .define_address("LOADER_IEC_STATE", 0x3E20)
-        .define_address("LOADER_UNTHROTTLED", 0x3E3F)
-        .define_address("LOADER_PHASES_LEFT", 0x3E3C)
-        .define_address("LOADER_PHASE_SKIPS", 0x3E3D)
-        .define_address("LOADER_PAUSED", 0x3E3E)
-        .define_address("LOADER_STATUS", 0x80)
-        .define_address("VIC2_IRQ_STATUS", 0xD019)
-        .define_address("VIC2_BORDER_COLOR", 0xD020)
-        .define_address("C64_IRQ_EPLOGUE", 0xEA81)
-        .module(ModuleBuilder::default().instructions(hooks).build())
-        .module(Irq::module())
-        .build()?;
-    application.validate()?;
-    let source = DasmGenerator::default().generate(application)?;
-
-    assert!(source.contains(
-        "engine__irq__nmi_handler:\n  pha\n  inc ENGINE_NMI_ACTIVE\n  lda #$04\n  sta VIC2_BORDER_COLOR\n  lda #$00\n  sta CIA2_TIMER_A_CONTROL\n  sta CIA2_TIMER_B_CONTROL\n  lda CIA2_IRQ_CONTROL"
-    ));
-    // Dense loader NMIs can postpone the raster IRQ indefinitely, so each NMI
-    // acknowledges a pending raster latch and keeps the refresh countdown moving.
-    assert!(source.contains("  lda VIC2_IRQ_STATUS\n  and #$01\n  beq engine__irq__nmi_handler__no_raster"));
-    assert!(source.contains(
-        "  inc REFRESH_STOLEN_REFRESHES\n  lda #$0A\n  sta VIC2_BORDER_COLOR\n  jsr engine__refresh__on_refresh\n  lda #$FF\n  sta VIC2_IRQ_STATUS"
-    ));
-    assert!(source.contains(
-        "engine__irq__nmi_handler__no_raster:\n  lda ENGINE_NMI_ACTIVE\n  cmp #$01\n  bne engine__irq__nmi_handler__nested"
-    ));
-    assert!(source.contains("  lda ENGINE_NMI_TIMER_B_PENDING\n  bne engine__irq__nmi_handler__timer_b"));
-    assert!(source.contains(
-        "engine__irq__nmi_handler__nested:\n  lda #$09\n  sta VIC2_BORDER_COLOR\n  dec ENGINE_NMI_ACTIVE\n  pla\n  rti"
-    ));
-    assert!(source.contains(
-        "engine__irq__nmi_handler__timer_b:\n  lda #$08\n  sta VIC2_BORDER_COLOR\n  lda #$00\n  sta ENGINE_NMI_TIMER_B_PENDING\n  lda #$02\n  sta CIA2_IRQ_CONTROL\n  lda #$00\n  sta CIA2_TIMER_B_CONTROL\n  lda #$32\n  sta CIA2_TIMER_A_LO"
-    ));
-    assert!(source.contains(
-        "engine__irq__nmi_handler__owner_done:\n  lda LOADER_STATUS\n  and #$02\n  beq engine__irq__nmi_handler__idle"
-    ));
-    assert!(source.contains("  lda #$02\n  sta VIC2_BORDER_COLOR\n  jsr engine__loader__on_irq"));
-    assert!(source.contains("  lda #$01\n  sta ENGINE_NMI_TIMER_B_PENDING\n  lda #$09\n  sta CIA2_TIMER_B_CONTROL"));
-    assert!(source.contains("engine__irq__nmi_handler__idle:\n  lda #$0C\n  sta VIC2_BORDER_COLOR"));
-    assert!(source.contains("  lda LOADER_PHASES_LEFT\n  beq engine__irq__nmi_handler__budget_exhausted"));
-    assert!(source.contains(
-        "engine__irq__nmi_handler__budget_exhausted:\n  inc LOADER_PHASE_SKIPS\n  lda #$05\n  sta VIC2_BORDER_COLOR"
-    ));
-    assert!(source.contains("engine__irq__nmi_handler__clear_guard:\n  lda #$00\n  sta ENGINE_NMI_ACTIVE\n  pla\n  tay\n  pla\n  tax\n  pla\n  rti"));
-    assert!(!source.contains("engine__irq__nmi_handler__nested:\n  dec ENGINE_NMI_ACTIVE\n  jmp engine__irq__epilogue"));
-    assert!(!source.contains("sta ENGINE_NMI_A\n"));
-    assert!(!source.contains("lda ENGINE_NMI_A\n"));
-    Ok(())
-}
-
-#[test]
-fn nmi_handler_schedules_the_next_phase_only_while_busy() -> AssemblerResult<()> {
-    const STOP_ADDRESS: u16 = 0x0200;
-
+fn loader_step_is_idle_when_no_job_is_active() -> AssemblerResult<()> {
     let main = InstructionBuilder::default()
-        .jmp_addr("engine__irq__nmi_handler")
+        .lda_imm(0)
+        .sta_addr("LOADER_STATUS")
+        .jsr_addr("engine__loader__step")
+        .raw(&[0xFF])
         .build();
-    let hooks = InstructionBuilder::default()
-        .label("engine__loader__on_irq")
+    let backend = InstructionBuilder::default()
+        .label("engine__loader__backend__init")
+        .rts()
+        .label("engine__loader__backend__start")
+        .rts()
+        .label("engine__loader__backend__step")
         .inc_addr("LOADER_TEST_CALLS")
         .rts()
-        .label("engine__refresh__on_refresh")
+        .label("engine__loader__backend__deinit")
         .rts()
         .build();
     let application = ApplicationBuilder::default()
-        .define_address("CIA2_IRQ_CONTROL", CIA2_IRQ_CONTROL)
-        .define_address("CIA2_TIMER_A_CONTROL", CIA2_TIMER_A_CONTROL)
-        .define_address("CIA2_TIMER_A_LO", 0xDD04)
-        .define_address("CIA2_TIMER_A_HI", 0xDD05)
-        .define_address("CIA2_TIMER_B_CONTROL", 0xDD0F)
-        .define_address("CIA2_TIMER_B_LO", 0xDD06)
-        .define_address("CIA2_TIMER_B_HI", 0xDD07)
-        .define_address("ENGINE_NMI_ACTIVE", 0x3E31)
-        .define_address("ENGINE_NMI_TIMER_B_PENDING", ENGINE_NMI_TIMER_B_PENDING)
-        .define_address("REFRESH_STOLEN_REFRESHES", 0x3E3A)
-        .define_address("LOADER_IEC_STATE", 0x3E20)
-        .define_address("LOADER_UNTHROTTLED", 0x3E3F)
-        .define_address("LOADER_PHASES_LEFT", 0x3E3C)
-        .define_address("LOADER_PHASE_SKIPS", 0x3E3D)
-        .define_address("LOADER_PAUSED", 0x3E3E)
-        .define_address("LOADER_STATUS", LOADER_STATUS)
+        .define_address("CURRENT_PTR", 0xFE)
         .define_address("LOADER_TEST_CALLS", LOADER_TEST_CALLS)
-        .define_address("VIC2_IRQ_STATUS", 0xD019)
-        .define_address("VIC2_BORDER_COLOR", 0xD020)
-        .define_address("C64_IRQ_EPLOGUE", 0xEA81)
+        .add_loader_addresses()
+        .add_resource_addresses()
         .module(ModuleBuilder::default().instructions(main).build())
-        .module(ModuleBuilder::default().instructions(hooks).build())
-        .module(Irq::module())
+        .module(ModuleBuilder::default().instructions(backend).build())
+        .module(resource_table_module())
+        .module(c64_encoder::command::modules::Resource::module())
+        .module(c64_encoder::command::modules::Loader::module())
         .build()?;
     application.validate()?;
+    let mut cpu = run_program(application)?;
 
-    let program = ProgramGenerator::default().generate(application)?;
-    let mut bus = IcrBus::default();
-    bus.memory.set_byte(LOADER_STATUS, 0b0000_0010);
-    bus.memory.set_byte(0x3E3C, 1);
-    bus.memory.set_byte(STOP_ADDRESS, 0xFF);
-    seed_interrupt_frame(&mut bus, STOP_ADDRESS);
-    bus.set_bytes(PROGRAM_ADDRESS, &program[2..]);
-
-    let mut cpu = CPU::new(bus, Nmos6502);
-    cpu.registers.stack_pointer.0 = 0xF6;
-    cpu.registers.accumulator = NMI_FRAME_A;
-    cpu.registers.index_x = NMI_FRAME_X;
-    cpu.registers.index_y = NMI_FRAME_Y;
-    cpu.registers.program_counter = PROGRAM_ADDRESS;
-    cpu.run();
-
-    assert_eq!(cpu.memory.irq_control_writes, vec![0x02, 0x82]);
-    assert_eq!(cpu.memory.timer_control_writes, vec![0x00, 0x00, 0x00, 0x09]);
-    assert_eq!(cpu.memory.get_byte(0x3E31), 0);
-    assert_eq!(cpu.memory.get_byte(ENGINE_NMI_TIMER_B_PENDING), 1);
-    assert_eq!(cpu.memory.get_byte(LOADER_TEST_CALLS), 1);
-    assert_eq!(cpu.registers.accumulator, NMI_FRAME_A);
-    assert_eq!(cpu.registers.index_x, NMI_FRAME_X);
-    assert_eq!(cpu.registers.index_y, NMI_FRAME_Y);
-    assert_eq!(cpu.registers.stack_pointer.0, 0xF9);
-    Ok(())
-}
-
-#[test]
-fn nmi_handler_pauses_the_loader_when_the_refresh_budget_is_spent() -> AssemblerResult<()> {
-    const STOP_ADDRESS: u16 = 0x0200;
-
-    let main = InstructionBuilder::default()
-        .jmp_addr("engine__irq__nmi_handler")
-        .build();
-    let hooks = InstructionBuilder::default()
-        .label("engine__loader__on_irq")
-        .inc_addr("LOADER_TEST_CALLS")
-        .rts()
-        .label("engine__refresh__on_refresh")
-        .rts()
-        .build();
-    let application = ApplicationBuilder::default()
-        .define_address("CIA2_IRQ_CONTROL", CIA2_IRQ_CONTROL)
-        .define_address("CIA2_TIMER_A_CONTROL", CIA2_TIMER_A_CONTROL)
-        .define_address("CIA2_TIMER_A_LO", 0xDD04)
-        .define_address("CIA2_TIMER_A_HI", 0xDD05)
-        .define_address("CIA2_TIMER_B_CONTROL", 0xDD0F)
-        .define_address("CIA2_TIMER_B_LO", 0xDD06)
-        .define_address("CIA2_TIMER_B_HI", 0xDD07)
-        .define_address("ENGINE_NMI_ACTIVE", 0x3E31)
-        .define_address("ENGINE_NMI_TIMER_B_PENDING", ENGINE_NMI_TIMER_B_PENDING)
-        .define_address("REFRESH_STOLEN_REFRESHES", 0x3E3A)
-        .define_address("LOADER_IEC_STATE", 0x3E20)
-        .define_address("LOADER_UNTHROTTLED", 0x3E3F)
-        .define_address("LOADER_PHASES_LEFT", 0x3E3C)
-        .define_address("LOADER_PHASE_SKIPS", 0x3E3D)
-        .define_address("LOADER_PAUSED", 0x3E3E)
-        .define_address("LOADER_STATUS", LOADER_STATUS)
-        .define_address("LOADER_TEST_CALLS", LOADER_TEST_CALLS)
-        .define_address("VIC2_IRQ_STATUS", 0xD019)
-        .define_address("VIC2_BORDER_COLOR", 0xD020)
-        .define_address("C64_IRQ_EPLOGUE", 0xEA81)
-        .module(ModuleBuilder::default().instructions(main).build())
-        .module(ModuleBuilder::default().instructions(hooks).build())
-        .module(Irq::module())
-        .build()?;
-    application.validate()?;
-
-    let program = ProgramGenerator::default().generate(application)?;
-    let mut bus = IcrBus::default();
-    bus.memory.set_byte(LOADER_STATUS, 0b0000_0010);
-    // Only the sector-receive state participates in the budget.
-    bus.memory.set_byte(0x3E20, 13);
-    bus.memory.set_byte(0x3E3C, 0);
-    bus.memory.set_byte(STOP_ADDRESS, 0xFF);
-    seed_interrupt_frame(&mut bus, STOP_ADDRESS);
-    bus.set_bytes(PROGRAM_ADDRESS, &program[2..]);
-
-    let mut cpu = CPU::new(bus, Nmos6502);
-    cpu.registers.stack_pointer.0 = 0xF6;
-    cpu.registers.accumulator = NMI_FRAME_A;
-    cpu.registers.index_x = NMI_FRAME_X;
-    cpu.registers.index_y = NMI_FRAME_Y;
-    cpu.registers.program_counter = PROGRAM_ADDRESS;
-    cpu.run();
-
-    assert!(cpu.memory.irq_control_writes.is_empty());
-    assert_eq!(cpu.memory.timer_control_writes, vec![0x00, 0x00, 0x00, 0x00]);
-    assert_eq!(cpu.memory.get_byte(0x3E31), 0);
-    assert_eq!(cpu.memory.get_byte(ENGINE_NMI_TIMER_B_PENDING), 0);
-    assert_eq!(cpu.memory.get_byte(0x3E3D), 1);
-    assert_eq!(cpu.memory.get_byte(0x3E3E), 1);
     assert_eq!(cpu.memory.get_byte(LOADER_TEST_CALLS), 0);
-    assert_eq!(cpu.registers.accumulator, NMI_FRAME_A);
-    assert_eq!(cpu.registers.index_x, NMI_FRAME_X);
-    assert_eq!(cpu.registers.index_y, NMI_FRAME_Y);
-    assert_eq!(cpu.registers.stack_pointer.0, 0xF9);
     Ok(())
 }
 
 #[test]
-fn nmi_handler_ignores_receive_budget_when_loader_is_unthrottled() -> AssemblerResult<()> {
-    const STOP_ADDRESS: u16 = 0x0200;
-
+fn loader_step_advances_the_backend_while_a_job_is_active() -> AssemblerResult<()> {
     let main = InstructionBuilder::default()
-        .jmp_addr("engine__irq__nmi_handler")
+        .lda_imm(0b0000_0010)
+        .sta_addr("LOADER_STATUS")
+        .jsr_addr("engine__loader__step")
+        .raw(&[0xFF])
         .build();
-    let hooks = InstructionBuilder::default()
-        .label("engine__loader__on_irq")
+    let backend = InstructionBuilder::default()
+        .label("engine__loader__backend__init")
+        .rts()
+        .label("engine__loader__backend__start")
+        .rts()
+        .label("engine__loader__backend__step")
         .inc_addr("LOADER_TEST_CALLS")
         .rts()
-        .label("engine__refresh__on_refresh")
+        .label("engine__loader__backend__deinit")
         .rts()
         .build();
     let application = ApplicationBuilder::default()
-        .define_address("CIA2_IRQ_CONTROL", CIA2_IRQ_CONTROL)
-        .define_address("CIA2_TIMER_A_CONTROL", CIA2_TIMER_A_CONTROL)
-        .define_address("CIA2_TIMER_A_LO", 0xDD04)
-        .define_address("CIA2_TIMER_A_HI", 0xDD05)
-        .define_address("CIA2_TIMER_B_CONTROL", 0xDD0F)
-        .define_address("CIA2_TIMER_B_LO", 0xDD06)
-        .define_address("CIA2_TIMER_B_HI", 0xDD07)
-        .define_address("ENGINE_NMI_ACTIVE", 0x3E31)
-        .define_address("ENGINE_NMI_TIMER_B_PENDING", ENGINE_NMI_TIMER_B_PENDING)
-        .define_address("REFRESH_STOLEN_REFRESHES", 0x3E3A)
-        .define_address("LOADER_IEC_STATE", 0x3E20)
-        .define_address("LOADER_UNTHROTTLED", 0x3E3F)
-        .define_address("LOADER_PHASES_LEFT", 0x3E3C)
-        .define_address("LOADER_PHASE_SKIPS", 0x3E3D)
-        .define_address("LOADER_PAUSED", 0x3E3E)
-        .define_address("LOADER_STATUS", LOADER_STATUS)
+        .define_address("CURRENT_PTR", 0xFE)
         .define_address("LOADER_TEST_CALLS", LOADER_TEST_CALLS)
-        .define_address("VIC2_IRQ_STATUS", 0xD019)
-        .define_address("VIC2_BORDER_COLOR", 0xD020)
-        .define_address("C64_IRQ_EPLOGUE", 0xEA81)
+        .add_loader_addresses()
+        .add_resource_addresses()
         .module(ModuleBuilder::default().instructions(main).build())
-        .module(ModuleBuilder::default().instructions(hooks).build())
-        .module(Irq::module())
+        .module(ModuleBuilder::default().instructions(backend).build())
+        .module(resource_table_module())
+        .module(c64_encoder::command::modules::Resource::module())
+        .module(c64_encoder::command::modules::Loader::module())
         .build()?;
     application.validate()?;
+    let mut cpu = run_program(application)?;
 
-    let program = ProgramGenerator::default().generate(application)?;
-    let mut bus = IcrBus::default();
-    bus.memory.set_byte(LOADER_STATUS, 0b0000_0010);
-    bus.memory.set_byte(0x3E20, 13); // LOADER_IEC_STATE_RECV
-    bus.memory.set_byte(0x3E3F, 1); // LOADER_UNTHROTTLED
-    bus.memory.set_byte(0x3E3C, 0); // exhausted budget should be ignored
-    bus.memory.set_byte(STOP_ADDRESS, 0xFF);
-    seed_interrupt_frame(&mut bus, STOP_ADDRESS);
-    bus.set_bytes(PROGRAM_ADDRESS, &program[2..]);
-
-    let mut cpu = CPU::new(bus, Nmos6502);
-    cpu.registers.stack_pointer.0 = 0xF6;
-    cpu.registers.accumulator = NMI_FRAME_A;
-    cpu.registers.index_x = NMI_FRAME_X;
-    cpu.registers.index_y = NMI_FRAME_Y;
-    cpu.registers.program_counter = PROGRAM_ADDRESS;
-    cpu.run();
-
-    assert_eq!(cpu.memory.irq_control_writes, vec![0x02, 0x82]);
-    assert_eq!(cpu.memory.timer_control_writes, vec![0x00, 0x00, 0x00, 0x09]);
-    assert_eq!(cpu.memory.get_byte(ENGINE_NMI_TIMER_B_PENDING), 1);
-    assert_eq!(cpu.memory.get_byte(0x3E3C), 0);
-    assert_eq!(cpu.memory.get_byte(0x3E3D), 0);
-    assert_eq!(cpu.memory.get_byte(0x3E3E), 0);
     assert_eq!(cpu.memory.get_byte(LOADER_TEST_CALLS), 1);
-    assert_eq!(cpu.registers.stack_pointer.0, 0xF9);
     Ok(())
 }
 
 #[test]
-fn nmi_handler_does_not_consume_budget_for_non_receive_loader_states() -> AssemblerResult<()> {
-    const STOP_ADDRESS: u16 = 0x0200;
+fn busy_loader_never_runs_inside_the_raster_irq() -> AssemblerResult<()> {
+    const STOP_ADDRESS: u16 = 0x7F00;
+    const MUSIC_TICKS: u16 = 0x3E50;
+    const REFRESH_TICKS: u16 = 0x3E51;
+    const LOADER_STEPS: u16 = 0x3E52;
 
-    let main = InstructionBuilder::default()
-        .jmp_addr("engine__irq__nmi_handler")
-        .build();
+    let main = InstructionBuilder::default().rts().build();
     let hooks = InstructionBuilder::default()
-        .label("engine__loader__on_irq")
-        .inc_addr("LOADER_TEST_CALLS")
+        .label("engine__music__tick")
+        .inc_addr("MUSIC_TICKS")
         .rts()
         .label("engine__refresh__on_refresh")
+        .inc_addr("REFRESH_TICKS")
+        .rts()
+        .label("engine__loader__step")
+        .inc_addr("LOADER_STEPS")
         .rts()
         .build();
     let application = ApplicationBuilder::default()
-        .define_address("CIA2_IRQ_CONTROL", CIA2_IRQ_CONTROL)
-        .define_address("CIA2_TIMER_A_CONTROL", CIA2_TIMER_A_CONTROL)
-        .define_address("CIA2_TIMER_A_LO", 0xDD04)
-        .define_address("CIA2_TIMER_A_HI", 0xDD05)
-        .define_address("CIA2_TIMER_B_CONTROL", 0xDD0F)
-        .define_address("CIA2_TIMER_B_LO", 0xDD06)
-        .define_address("CIA2_TIMER_B_HI", 0xDD07)
-        .define_address("ENGINE_NMI_ACTIVE", 0x3E31)
-        .define_address("ENGINE_NMI_TIMER_B_PENDING", ENGINE_NMI_TIMER_B_PENDING)
-        .define_address("REFRESH_STOLEN_REFRESHES", 0x3E3A)
-        .define_address("LOADER_IEC_STATE", 0x3E20)
-        .define_address("LOADER_UNTHROTTLED", 0x3E3F)
-        .define_address("LOADER_PHASES_LEFT", 0x3E3C)
-        .define_address("LOADER_PHASE_SKIPS", 0x3E3D)
-        .define_address("LOADER_PAUSED", 0x3E3E)
+        .include_vic2_defines()
+        .define_address("MUSIC_TICKS", MUSIC_TICKS)
+        .define_address("REFRESH_TICKS", REFRESH_TICKS)
+        .define_address("LOADER_STEPS", LOADER_STEPS)
         .define_address("LOADER_STATUS", LOADER_STATUS)
-        .define_address("LOADER_TEST_CALLS", LOADER_TEST_CALLS)
-        .define_address("VIC2_IRQ_STATUS", 0xD019)
-        .define_address("VIC2_BORDER_COLOR", 0xD020)
-        .define_address("C64_IRQ_EPLOGUE", 0xEA81)
         .module(ModuleBuilder::default().instructions(main).build())
         .module(ModuleBuilder::default().instructions(hooks).build())
-        .module(Irq::module())
+        .module(Irq::module_with_debug(false))
         .build()?;
     application.validate()?;
-
+    let handler = application.lookup_address(&"engine__irq__handler".to_string())?;
     let program = ProgramGenerator::default().generate(application)?;
-    let mut bus = IcrBus::default();
-    bus.memory.set_byte(LOADER_STATUS, 0b0000_0010);
-    bus.memory.set_byte(0x3E20, 12); // command/send phase, not RECV
-    bus.memory.set_byte(0x3E3F, 0);
-    bus.memory.set_byte(0x3E3C, 1);
-    bus.memory.set_byte(STOP_ADDRESS, 0xFF);
-    seed_interrupt_frame(&mut bus, STOP_ADDRESS);
-    bus.set_bytes(PROGRAM_ADDRESS, &program[2..]);
+    let mut cpu = CPU::new(Memory::new(), Nmos6502);
+    cpu.memory.set_bytes(PROGRAM_ADDRESS, &program[2..]);
+    cpu.memory.set_byte(STOP_ADDRESS, 0xFF);
 
-    let mut cpu = CPU::new(bus, Nmos6502);
-    cpu.registers.stack_pointer.0 = 0xF6;
-    cpu.registers.accumulator = NMI_FRAME_A;
-    cpu.registers.index_x = NMI_FRAME_X;
-    cpu.registers.index_y = NMI_FRAME_Y;
-    cpu.registers.program_counter = PROGRAM_ADDRESS;
+    // Seed the frame the KERNAL IRQ entry would have pushed, then enter the
+    // handler directly. The loader is busy, so any accidental interrupt work
+    // would be visible as a step.
+    cpu.memory.set_byte(0x01F7, 0x11);
+    cpu.memory.set_byte(0x01F8, 0x22);
+    cpu.memory.set_byte(0x01F9, 0x33);
+    cpu.memory.set_byte(0x01FA, 0x20);
+    cpu.memory.set_byte(0x01FB, STOP_ADDRESS as u8);
+    cpu.memory.set_byte(0x01FC, (STOP_ADDRESS >> 8) as u8);
+    cpu.registers.stack_pointer = StackPointer(0xF6);
+    cpu.memory.set_byte(LOADER_STATUS, 0b0000_0010);
+    cpu.memory.set_byte(0xD019, 0b0000_0001);
+    cpu.registers.program_counter = handler;
     cpu.run();
 
-    assert_eq!(cpu.memory.irq_control_writes, vec![0x02, 0x82]);
-    assert_eq!(cpu.memory.timer_control_writes, vec![0x00, 0x00, 0x00, 0x09]);
-    assert_eq!(cpu.memory.get_byte(ENGINE_NMI_TIMER_B_PENDING), 1);
-    assert_eq!(cpu.memory.get_byte(0x3E3C), 1);
-    assert_eq!(cpu.memory.get_byte(0x3E3D), 0);
-    assert_eq!(cpu.memory.get_byte(0x3E3E), 0);
-    assert_eq!(cpu.memory.get_byte(LOADER_TEST_CALLS), 1);
-    assert_eq!(cpu.registers.stack_pointer.0, 0xF9);
-    Ok(())
-}
-
-#[test]
-fn nested_nmi_entry_does_not_run_the_loader_or_disturb_the_owner_stack() -> AssemblerResult<()> {
-    const STOP_ADDRESS: u16 = 0x0200;
-
-    let main = InstructionBuilder::default()
-        .jmp_addr("engine__irq__nmi_handler")
-        .build();
-    let hooks = InstructionBuilder::default()
-        .label("engine__loader__on_irq")
-        .inc_addr("LOADER_TEST_CALLS")
-        .rts()
-        .label("engine__refresh__on_refresh")
-        .rts()
-        .build();
-    let application = ApplicationBuilder::default()
-        .define_address("CIA2_IRQ_CONTROL", CIA2_IRQ_CONTROL)
-        .define_address("CIA2_TIMER_A_CONTROL", CIA2_TIMER_A_CONTROL)
-        .define_address("CIA2_TIMER_A_LO", 0xDD04)
-        .define_address("CIA2_TIMER_A_HI", 0xDD05)
-        .define_address("CIA2_TIMER_B_CONTROL", CIA2_TIMER_B_CONTROL)
-        .define_address("CIA2_TIMER_B_LO", 0xDD06)
-        .define_address("CIA2_TIMER_B_HI", 0xDD07)
-        .define_address("ENGINE_NMI_ACTIVE", 0x3E31)
-        .define_address("ENGINE_NMI_TIMER_B_PENDING", ENGINE_NMI_TIMER_B_PENDING)
-        .define_address("REFRESH_STOLEN_REFRESHES", 0x3E3A)
-        .define_address("LOADER_IEC_STATE", 0x3E20)
-        .define_address("LOADER_UNTHROTTLED", 0x3E3F)
-        .define_address("LOADER_PHASES_LEFT", 0x3E3C)
-        .define_address("LOADER_PHASE_SKIPS", 0x3E3D)
-        .define_address("LOADER_PAUSED", 0x3E3E)
-        .define_address("LOADER_STATUS", 0x80)
-        .define_address("LOADER_TEST_CALLS", LOADER_TEST_CALLS)
-        .define_address("VIC2_IRQ_STATUS", 0xD019)
-        .define_address("VIC2_BORDER_COLOR", 0xD020)
-        .define_address("C64_IRQ_EPLOGUE", 0xEA81)
-        .module(ModuleBuilder::default().instructions(main).build())
-        .module(ModuleBuilder::default().instructions(hooks).build())
-        .module(Irq::module())
-        .build()?;
-    application.validate()?;
-
-    let program = ProgramGenerator::default().generate(application)?;
-    let mut bus = IcrBus::default();
-    bus.memory.set_byte(0x3E31, 1);
-    bus.memory.set_byte(LOADER_STATUS, 0b0000_0010);
-    bus.memory.set_byte(STOP_ADDRESS, 0xFF);
-    seed_interrupt_frame(&mut bus, STOP_ADDRESS);
-    bus.set_bytes(PROGRAM_ADDRESS, &program[2..]);
-
-    let mut cpu = CPU::new(bus, Nmos6502);
-    cpu.registers.stack_pointer.0 = 0xF6;
-    cpu.registers.accumulator = NMI_FRAME_A;
-    cpu.registers.index_x = NMI_FRAME_X;
-    cpu.registers.index_y = NMI_FRAME_Y;
-    cpu.registers.program_counter = PROGRAM_ADDRESS;
-    cpu.run();
-
-    assert!(cpu.memory.irq_control_writes.is_empty());
-    assert_eq!(cpu.memory.timer_control_writes, vec![0x00, 0x00]);
-    assert_eq!(cpu.memory.get_byte(0x3E31), 1);
-    assert_eq!(cpu.memory.get_byte(ENGINE_NMI_TIMER_B_PENDING), 0);
-    assert_eq!(cpu.memory.get_byte(LOADER_TEST_CALLS), 0);
-    assert_eq!(cpu.registers.accumulator, NMI_FRAME_A);
-    assert_eq!(cpu.registers.index_x, NMI_FRAME_X);
-    assert_eq!(cpu.registers.index_y, NMI_FRAME_Y);
-    assert_eq!(cpu.registers.stack_pointer.0, 0xF9);
-    Ok(())
-}
-
-#[test]
-fn timer_b_nmi_restarts_timer_a_without_running_the_loader() -> AssemblerResult<()> {
-    const STOP_ADDRESS: u16 = 0x0200;
-
-    let main = InstructionBuilder::default()
-        .jmp_addr("engine__irq__nmi_handler")
-        .build();
-    let hooks = InstructionBuilder::default()
-        .label("engine__loader__on_irq")
-        .inc_addr("LOADER_TEST_CALLS")
-        .rts()
-        .label("engine__refresh__on_refresh")
-        .rts()
-        .build();
-    let application = ApplicationBuilder::default()
-        .define_address("CIA2_IRQ_CONTROL", CIA2_IRQ_CONTROL)
-        .define_address("CIA2_TIMER_A_CONTROL", CIA2_TIMER_A_CONTROL)
-        .define_address("CIA2_TIMER_A_LO", 0xDD04)
-        .define_address("CIA2_TIMER_A_HI", 0xDD05)
-        .define_address("CIA2_TIMER_B_CONTROL", CIA2_TIMER_B_CONTROL)
-        .define_address("CIA2_TIMER_B_LO", 0xDD06)
-        .define_address("CIA2_TIMER_B_HI", 0xDD07)
-        .define_address("ENGINE_NMI_ACTIVE", 0x3E31)
-        .define_address("ENGINE_NMI_TIMER_B_PENDING", ENGINE_NMI_TIMER_B_PENDING)
-        .define_address("REFRESH_STOLEN_REFRESHES", 0x3E3A)
-        .define_address("LOADER_IEC_STATE", 0x3E20)
-        .define_address("LOADER_UNTHROTTLED", 0x3E3F)
-        .define_address("LOADER_PHASES_LEFT", 0x3E3C)
-        .define_address("LOADER_PHASE_SKIPS", 0x3E3D)
-        .define_address("LOADER_PAUSED", 0x3E3E)
-        .define_address("LOADER_STATUS", 0x80)
-        .define_address("LOADER_TEST_CALLS", LOADER_TEST_CALLS)
-        .define_address("VIC2_IRQ_STATUS", 0xD019)
-        .define_address("VIC2_BORDER_COLOR", 0xD020)
-        .define_address("C64_IRQ_EPLOGUE", 0xEA81)
-        .module(ModuleBuilder::default().instructions(main).build())
-        .module(ModuleBuilder::default().instructions(hooks).build())
-        .module(Irq::module())
-        .build()?;
-    application.validate()?;
-
-    let program = ProgramGenerator::default().generate(application)?;
-    let mut bus = IcrBus::default();
-    bus.memory.set_byte(ENGINE_NMI_TIMER_B_PENDING, 1);
-    bus.memory.set_byte(0x3E31, 0);
-    bus.memory.set_byte(LOADER_STATUS, 0b0000_0010);
-    bus.memory.set_byte(STOP_ADDRESS, 0xFF);
-    seed_interrupt_frame(&mut bus, STOP_ADDRESS);
-    bus.set_bytes(PROGRAM_ADDRESS, &program[2..]);
-
-    let mut cpu = CPU::new(bus, Nmos6502);
-    cpu.registers.stack_pointer.0 = 0xF6;
-    cpu.registers.accumulator = NMI_FRAME_A;
-    cpu.registers.index_x = NMI_FRAME_X;
-    cpu.registers.index_y = NMI_FRAME_Y;
-    cpu.registers.program_counter = PROGRAM_ADDRESS;
-    cpu.run();
-
-    assert_eq!(cpu.memory.irq_control_writes, vec![0x02, 0x81]);
-    assert_eq!(cpu.memory.timer_control_writes, vec![0x00, 0x00, 0x00, 0x01]);
-    assert_eq!(cpu.memory.get_byte(0xDD04), 50);
-    assert_eq!(cpu.memory.get_byte(0xDD05), 0);
-    assert_eq!(cpu.memory.get_byte(0x3E31), 0);
-    assert_eq!(cpu.memory.get_byte(ENGINE_NMI_TIMER_B_PENDING), 0);
-    assert_eq!(cpu.memory.get_byte(LOADER_TEST_CALLS), 0);
-    assert_eq!(cpu.registers.accumulator, NMI_FRAME_A);
-    assert_eq!(cpu.registers.index_x, NMI_FRAME_X);
-    assert_eq!(cpu.registers.index_y, NMI_FRAME_Y);
-    assert_eq!(cpu.registers.stack_pointer.0, 0xF9);
+    assert_eq!(cpu.memory.get_byte(MUSIC_TICKS), 1);
+    assert_eq!(cpu.memory.get_byte(REFRESH_TICKS), 1);
+    assert_eq!(
+        cpu.memory.get_byte(LOADER_STEPS),
+        0,
+        "a busy loader must not be advanced from the music/refresh interrupt"
+    );
     Ok(())
 }
 
@@ -1623,14 +1244,15 @@ fn full_runtime_application_has_expected_primitives_without_interpreter_state() 
         "engine__resource__use:",
         "engine__loader__init:",
         "engine__loader__start:",
+        "engine__loader__step:",
         "engine__loader__wait_loaded:",
-        "engine__loader__on_irq:",
         "engine__loader__deinit:",
         "engine__condition__init:",
         "engine__condition__music_before:",
         "engine__condition__disk_turned:",
         "engine__condition__load_complete:",
-        "engine__loader__regular__enable_timer:",
+        "engine__loader__backend__step:",
+        "engine__loader__regular__step_delay:",
         "engine__loader__regular__disable_timer:",
         "engine__loader__regular__timeout_tick:",
         "engine__loader__regular__send_phase:",
@@ -1653,7 +1275,7 @@ fn full_runtime_application_has_expected_primitives_without_interpreter_state() 
         "engine__bank__init:",
         "engine__bank__restore:",
         "engine__irq__handler:",
-        "engine__irq__nmi_handler:",
+        "engine__music__tick:",
         "resource_table:",
     ] {
         assert!(source.contains(label), "missing {label}");
@@ -1667,15 +1289,47 @@ fn full_runtime_application_has_expected_primitives_without_interpreter_state() 
     // is only the global IRQ flag, so testing it mistakes other VIC IRQs.
     assert!(source.contains("  lda #$01\n  sta VIC2_IRQ_ENABLE"));
     assert!(source.contains("  lda VIC2_IRQ_STATUS\n  and #$01\n  beq engine__irq__handler__other_source"));
-    assert!(source.contains("  lda #$07\n  sta VIC2_BORDER_COLOR\n  jsr engine__refresh__on_refresh"));
-    assert!(source.contains("  lda #$0E\n  sta VIC2_BORDER_COLOR"));
+    // Release builds must not emit the border trace at all. Decoder commands
+    // may still set a real border from streamed data.
+    assert!(!source.contains("lda #$00\n  sta VIC2_BORDER_COLOR"));
+    assert!(!source.contains("lda #$07\n  sta VIC2_BORDER_COLOR"));
+    assert!(!source.contains("lda #$0E\n  sta VIC2_BORDER_COLOR"));
     // Acknowledge every VIC latch on both paths. If the raster latch is clear
     // but another VIC latch is set, the global IRQ flag can stay asserted and
     // starve playback; only refresh accounting is conditional on bit 0.
     assert!(source.contains("  beq engine__irq__handler__other_source"));
     assert!(source.contains("engine__irq__handler__clear_latches:\n  lda #$FF\n  sta VIC2_IRQ_STATUS"));
     assert!(source.contains("  jmp engine__irq__epilogue"));
-    assert!(source.contains("  jsr engine__loader__on_irq"));
+    assert!(!source.contains("engine__irq__nmi_handler"));
+    assert!(!source.contains("engine__loader__on_irq"));
+    assert!(!source.contains("engine__loader__regular__enable_timer"));
+
+    // Music owns the first slot in the raster handler; disk work never enters
+    // the interrupt path.
+    let irq_handler = source
+        .split("engine__irq__handler:")
+        .nth(1)
+        .expect("missing engine__irq__handler")
+        .split("; --- Function end: ENGINE__IRQ__HANDLER ---")
+        .next()
+        .expect("unterminated engine__irq__handler");
+    assert!(irq_handler.contains("  jsr engine__music__tick\n  lda VIC2_IRQ_STATUS"));
+    assert!(!irq_handler.contains("engine__loader__step"));
+    assert!(!irq_handler.contains("CIA2_TIMER"));
+    assert!(!irq_handler.contains("VIC2_BORDER_COLOR"));
+
+    // Loader progress is offered only after the frame work and only while a
+    // full refresh is still reserved.
+    let refresh_wait = source
+        .split("engine__refresh__wait:")
+        .nth(1)
+        .expect("missing engine__refresh__wait")
+        .split("; --- Function end: ENGINE__REFRESH__WAIT ---")
+        .next()
+        .expect("unterminated engine__refresh__wait");
+    assert!(refresh_wait.contains("  cmp #$02"));
+    assert!(refresh_wait.contains("  bcc engine__refresh__wait__spin"));
+    assert!(refresh_wait.contains("  jsr engine__loader__step"));
     assert!(!source.contains("LOADER_WAIT_REQUIRED"));
     assert!(!source.contains("SEQUENCE_PTR"));
     assert!(!source.contains("engine__sequence__opcode"));
@@ -1728,7 +1382,7 @@ fn explicit_stub_backend_selection_keeps_the_shared_loader_contract() -> Assembl
     assert!(!source.contains("ENGINE__LOADER__BACKEND_REGULAR"));
     for label in [
         "engine__loader__start:",
-        "engine__loader__on_irq:",
+        "engine__loader__step:",
         "engine__loader__wait_loaded:",
         "engine__loader__deinit:",
         "engine__resource__use:",

@@ -39,9 +39,9 @@ Terminology used below:
 - Rust sequence model and assembly emitter.
 - Generated resource table and named constants.
 - Emitted assembly sequence using loader/wait/play/wait-refresh primitives.
-- Async single-job loader contract; the one-load-before-next-wait discipline is validated in Rust, while `WaitLoaded` only polls interrupt-driven completion.
-- A selectable loader backend. The default “regular” backend is host-side, CIA2 Timer A NMI-driven 1541 DOS-sector reads over the standard IEC serial bus (no custom drive code) and is designed so frame playback continues while a load is in flight.
-- Separate interrupt hooks for raster refresh pacing and CIA2 Timer A loader servicing.
+- Async single-job loader contract; the one-load-before-next-wait discipline is validated in Rust, while `WaitLoaded` drives the polled loader to completion.
+- A selectable loader backend. The default “regular” backend is host-side 1541 DOS-sector reads over the standard IEC serial bus (no custom drive code) and is advanced in cooperative main-loop steps so frame playback and music always take priority.
+- One interrupt hook: raster refresh pacing. The loader owns no interrupt.
 - Frame resource pool at `$4000..$9FFF`.
 - Music region at `$A000..$BFFF`, requiring ROM bank-out.
 - D64 raw-sector mastering.
@@ -168,8 +168,8 @@ Runtime responsibilities:
 | `SequenceEmitter` | Generating 6502 assembly instructions and labels | Runtime interpretation |
 | Frame decoder | One frame record at `CURRENT_PTR` | Which resource/chunk to play next |
 | Loader backend | Async resource request, completion flag, destination fill | Timing decisions |
-| Regular DOS-sector backend | Host-side IEC/U1 sector reads advanced from CIA2 Timer A NMIs | Sequence control flow, music-driver specifics |
-| Interrupt hooks | Refresh countdown via raster IRQ + loader backend servicing via CIA2 Timer A NMI | Sequence control flow |
+| Regular DOS-sector backend | Host-side IEC/U1 sector reads advanced by cooperative loader steps | Sequence control flow, music-driver specifics |
+| Interrupt hooks | Refresh countdown via raster IRQ only; the loader is polled main-loop work | Sequence control flow |
 | Condition provider | Current music position, latched disk-turned signal | Choosing loop exits |
 | MasterPlanner | Sector ranges, destinations, reports from encoded resource sizes | Actual drive transfer |
 
@@ -551,19 +551,16 @@ Blackboard RAM (kept out of KERNAL/BASIC zero page because those routines still 
 | `$3E2D/$3E2E` | `LOADER_IEC_TIMEOUT_HI/LO` | Two-byte phase timeout. |
 | `$3E2F` | `REFRESH_WAIT_COUNT` | Count for `engine__refresh__wait_n`. |
 | `$3E30` | `LOADER_IEC_BUFFER_OPEN` | Remembers that DOS buffer 2 is already allocated. |
-| `$3E31` | `ENGINE_NMI_ACTIVE` | NMI re-entrancy guard; prevents a nested Timer A entry from running another loader phase. |
+| `$3E31` | *(retired)* | Former `ENGINE_NMI_ACTIVE`; the engine installs no NMI. |
 | `$3E32` | `LOADER_IEC_SETTLE` | Post-UNLISTEN/settle countdown before the next ATN. |
-| `$3E33` | `ENGINE_NMI_A` | Still defined for compatibility; the emitted handler does not use it. |
-| `$3E34` | `ENGINE_NMI_TIMER_B_PENDING` | Software handoff from owner NMI to Timer B NMI; the ICR flag is consumed by the handler itself. |
+| `$3E33` | *(retired)* | Former `ENGINE_NMI_A`; the engine installs no NMI. |
+| `$3E34` | *(retired)* | Former Timer B handoff; the loader owns no timer interrupt. |
 | `$3E35/$3E36` | `LOADER_IEC_POSITION/SCRATCH` | Regular-loader cursor scratch. |
 | `$3E37/$3E38` | `SEQUENCE_REMAINING_LO/HI` | Remaining frames in the current `StreamPart` replay pass. |
-| `$3E39` | `REFRESH_LATE_FRAMES` | Observability counter for frames that exhaust the refresh budget. |
-| `$3E3A` | `REFRESH_STOLEN_REFRESHES` | Observability counter for refreshes serviced from the NMI path. |
+| `$3E39` | `REFRESH_LATE_FRAMES` | Debug-only counter for frames that exhaust the refresh budget. |
+| `$3E3A` | *(retired)* | Former `REFRESH_STOLEN_REFRESHES`; no loader NMI can steal a refresh. |
 | `$3E3B` | `SEQUENCE_LOAD_DONE` | Latched load completion; switches only at the next replay pass boundary. |
-| `$3E3C` | `LOADER_PHASES_LEFT` | Receive phases still allowed in the current refresh. |
-| `$3E3D` | `LOADER_PHASE_SKIPS` | Observability counter for receives deferred by the refresh budget. |
-| `$3E3E` | `LOADER_PAUSED` | Set when budget exhaustion stopped the loader; the next raster refresh resumes it. |
-| `$3E3F` | `LOADER_UNTHROTTLED` | Blocking `wait_loaded` bypasses the receive budget while no playback is running. |
+| `$3E3C-$3E3F` | *(retired)* | Former loader budget/pause/unthrottle state; the cooperative step needs none. |
 
 There is no `SEQUENCE_PTR`, no interpreter loop state, and no loop stack. In particular, `$87` is ordinary scratch; no `LOADER_WAIT_REQUIRED` latch exists at runtime.
 
@@ -579,12 +576,12 @@ The VIC setup remains `C64_BANK_SELECTION = 0`, `VIC2_MEMORY_SETUP = 3` from `sr
 |---|---|---|
 | `engine.rs` | `engine__init`, `engine__stream__init`, `engine__deinit`, `engine__frame__process`, `engine__frame__play_n`, `engine__play_stream` | Split setup from playback; add frame-count primitive. |
 | `resource.rs` | `engine__resource__use`, `engine__resource__dest`, `engine__resource__sector_count` | Resource-table lookups; no kind or frame-count lookup. |
-| `loader.rs` | `engine__loader__init`, `engine__loader__start`, `engine__loader__wait_loaded`, `engine__loader__is_done`, `engine__loader__on_irq`, `engine__loader__deinit` | Async single-job loader contract shared by all backends. |
-| `loader_regular.rs` | backend implementation of the same entry points | Default regular backend: host-side DOS-sector reads over standard IEC, advanced by CIA2 Timer A NMIs. |
+| `loader.rs` | `engine__loader__init`, `engine__loader__start`, `engine__loader__step`, `engine__loader__wait_loaded`, `engine__loader__is_done`, `engine__loader__deinit` | Async single-job loader contract shared by all backends. |
+| `loader_regular.rs` | backend implementation of the same entry points | Default regular backend: host-side DOS-sector reads over standard IEC, advanced by cooperative `step` calls. |
 | `loader_stub.rs` | backend implementation of the same entry points | Deterministic test backend selected explicitly by CPU tests. |
 | `condition.rs` | `engine__condition__init`, `engine__condition__music_before`, `engine__condition__disk_turned`, `engine__condition__mark_disk_turned` | Condition checks for future loops. |
 | `bank.rs` | `engine__bank__init`, `engine__bank__restore` | Bank out/restores `$A000..$BFFF`. |
-| `irq.rs` | `engine__irq__handler`, `engine__irq__nmi_handler` | Owns `$0314` for raster refresh and `$0318` for CIA2 Timer A loader phases. |
+| `irq.rs` | `engine__irq__handler` | Owns `$0314` for music and raster refresh. No loader NMI is installed. |
 | `refresh.rs` | `engine__refresh__on_refresh` remains; `engine__refresh__irq` becomes a hook | Keeps countdown logic testable. |
 
 The stale `src/engine_gen.asm` is not edited.
@@ -629,7 +626,7 @@ The intro no longer calls `engine__stream__init` or `engine__play_stream`; it ca
 
 ### 7.3 Loader contract
 
-The loader is an **asynchronous, single-job state machine**. Single-job correctness is a **Rust build-time property**: `SequenceEmitter::validate` rejects any sequence that reaches another `Load` or `End` with a pending job. Runtime has no wait-required latch; it trusts the emitted sequence. The emitted sequence only schedules and polls; the actual transfer is advanced by `engine__loader__on_irq` from the CIA2 Timer A NMI handler. There is no queue and no second job descriptor.
+The loader is an **asynchronous, single-job state machine**. Single-job correctness is a **Rust build-time property**: `SequenceEmitter::validate` rejects any sequence that reaches another `Load` or `End` with a pending job. Runtime has no wait-required latch; it trusts the emitted sequence. The emitted sequence only schedules, polls, and yields time; the actual transfer is advanced by `engine__loader__step` from the main loop. There is no queue and no second job descriptor.
 
 ```text
                    Load
@@ -639,7 +636,7 @@ The loader is an **asynchronous, single-job state machine**. Single-job correctn
                      LOADING --------------> DONE
                          ^                    |
                          |                    | WaitLoaded
-                  IRQ advances job            | (poll done only)
+              step advances job               | (drives step directly)
                          |                    v
                          +--------------> IDLE/READY
                                                |
@@ -648,11 +645,11 @@ The loader is an **asynchronous, single-job state machine**. Single-job correctn
 
 | Function | Contract |
 |---|---|
-| `engine__loader__init` | Initialize shared state and let the selected backend initialize itself. The regular backend does not enable CIA2 Timer A here; it starts the timer only for an active job. |
+| `engine__loader__init` | Initialize shared state and let the selected backend initialize itself. The regular backend leaves CIA2 timers stopped and masked. |
 | `engine__loader__start` | `A = resource_id`. Look up `resource_table[resource_id]`, copy the single job descriptor, set `LOADER_DST_PTR`, set busy/clear done, ask the selected backend to begin, and return immediately. It does not maintain or check a wait-required flag. |
-| `engine__loader__on_irq` | Called from `engine__irq__nmi_handler`. If busy, advance the one active job by a bounded chunk through the selected backend. Set done when complete. |
-| `engine__loader__is_done` | `Z=1` when bit 0 of `LOADER_STATUS` is set. Byte access is atomic with respect to the interrupt handlers. |
-| `engine__loader__wait_loaded` | Spin on `is_done`, then return. It does not clear a latch or re-arm `Load`. |
+| `engine__loader__step` | If busy, advance the one active job by a bounded chunk through the selected backend. Set done when complete. Called by `engine__refresh__wait` only after decode and while slack remains, or directly by `wait_loaded`. |
+| `engine__loader__is_done` | `Z=1` when bit 0 of `LOADER_STATUS` is set. |
+| `engine__loader__wait_loaded` | Loop `engine__loader__step` until DONE or ERROR, then return with C clear on success and set on error. It does not clear a latch or re-arm `Load`. |
 | `engine__loader__deinit` | Stop transfer, restore borrowed vectors/resources. |
 
 Directly calling `engine__loader__start` outside generated code with an active job is outside the contract and would overwrite the single descriptor. All production callers come from the validated Rust AST, so this cannot be emitted by mistake.
@@ -661,107 +658,65 @@ Backend selection is a **build-time Rust choice**, not a runtime mode byte. `add
 
 Initial implementation strategy:
 
-1. **Default regular backend** (`loader_regular.rs`): host-side state machine using standard 1541 DOS commands. It opens/uses a buffer, issues `U1` for each physical `(track, sector)`, reads the 256-byte sector over the standard IEC serial bus, and copies it to the resource destination. No custom 1541 drive code is uploaded and no KERNAL serial routine is called from an interrupt handler. Starting a job enables CIA2 Timer A; each Timer A NMI advances one bounded IEC step (a handshake phase for commands, a complete byte handshake for receive data), while the raster IRQ stays once-per-frame, so `engine__frame__process` keeps running on the main thread while a load is in flight.
-2. **Test stub** (`loader_stub.rs`): `start` copies a preloaded byte image into the destination and sets done immediately (or in bounded IRQ chunks). This keeps the whole sequence testable under `mos6502` without modelling the serial bus.
+1. **Default regular backend** (`loader_regular.rs`): host-side state machine using standard 1541 DOS commands. It opens/uses a buffer, issues `U1` for each physical `(track, sector)`, reads the 256-byte sector over the standard IEC serial bus, and copies it to the resource destination. No custom 1541 drive code is uploaded and no KERNAL serial routine is called from an interrupt handler, because no interrupt handler is involved. Each `engine__loader__step` advances one bounded IEC step (a handshake phase for commands, a complete byte handshake for receive data), while the raster IRQ stays once-per-frame, so music and `engine__frame__process` always keep their cadence. A slow drive simply takes more frames to finish.
+2. **Test stub** (`loader_stub.rs`): `start` copies a preloaded byte image into the destination and sets done immediately (or in bounded steps). This keeps the whole sequence testable under `mos6502` without modelling the serial bus.
 3. **Future backends**: a custom-drive-code loader can replace the regular backend behind the same entry points. Track/sector order, interleave, and D64 mastering remain planner concerns; the sequence never learns the transfer mechanism.
 4. **Bootstrap remains a follow-up**: the regular backend is expected to load the first resources itself. If cold-start reliability later requires KERNAL-loading a bootstrap resource, that changes only the first emitted `Load`/`WaitLoaded` pair, not the backend contract.
 
 ### 7.4 Interrupt ownership
 
-`.designs/refresh-rate.md` currently has `engine__refresh__irq` installed directly at `$0314`. The raster source is a maskable IRQ; CIA2 Timer A is wired to the CPU NMI, so the two hooks need separate vectors. `engine__refresh__init` saves and installs both, clears all VIC latches, and enables only the raster source (`#$01`) in `VIC2_IRQ_ENABLE`. Bits 1-3 select the collision and light-pen sources instead.
+The engine installs exactly one interrupt: `engine__irq__handler` at `$0314`.
+The raster source is enabled with `#$01` in `VIC2_IRQ_ENABLE`; bits 1-3 select
+the collision and light-pen sources instead. `engine__refresh__init` saves the
+KERNAL vector, stops and masks both CIA2 timers, clears all VIC latches, and
+keeps raster bit 8 of `$D011` clear. It does **not** install `$0318` and the
+loaders do not arm any timer.
 
 ```asm
 engine__irq__handler:                     ; $0314, entered after KERNAL saves A/X/Y
+    jsr engine__music__tick               ; animation/music outrank everything
     lda VIC2_IRQ_STATUS                   ; raster pending (bit 0; bit 7 is global IRQ)?
     and #$01
-    beq clear_latches
+    beq engine__irq__handler__other_source
     jsr engine__refresh__on_refresh       ; once-per-frame pacing countdown
-clear_latches:
+    jmp engine__irq__handler__clear_latches
+engine__irq__handler__other_source:
+engine__irq__handler__clear_latches:
     lda #$FF
-    sta VIC2_IRQ_STATUS                   ; acknowledge all VIC IRQ latches
+    sta VIC2_IRQ_STATUS                   ; acknowledge every VIC latch
     jmp engine__irq__epilogue             ; PLA/TAY/PLA/TAX/PLA/RTI
-
-engine__irq__nmi_handler:                 ; $0318, entered after only SEI; JMP ($0318)
-    pha                                   ; own A frame; X/Y are pushed by the owner
-    inc ENGINE_NMI_ACTIVE
-    lda #$00
-    sta CIA2_TIMER_A_CONTROL              ; stop both sources at entry
-    sta CIA2_TIMER_B_CONTROL
-    lda CIA2_IRQ_CONTROL                  ; read acknowledges the timer flag
-    lda VIC2_IRQ_STATUS                   ; cooperative raster service: dense loader
-    and #$01                              ; NMIs otherwise postpone the maskable IRQ
-    beq no_raster
-    jsr engine__refresh__on_refresh
-    lda #$FF
-    sta VIC2_IRQ_STATUS
-no_raster:
-    lda ENGINE_NMI_ACTIVE
-    cmp #$01
-    bne nested                            ; nested entry: leave the owner guard alone
-    lda ENGINE_NMI_TIMER_B_PENDING
-    bne timer_b                           ; one-shot Timer B restarts Timer A
-    txa
-    pha
-    tya
-    pha
-    jsr engine__loader__on_irq            ; advance one IEC phase
-    jmp owner_done
-nested:
-    dec ENGINE_NMI_ACTIVE
-    pla
-    rti                                   ; only A was saved; X/Y are untouched
-timer_b:
-    lda #$00
-    sta ENGINE_NMI_TIMER_B_PENDING
-    lda #$02
-    sta CIA2_IRQ_CONTROL                  ; mask Timer B
-    lda #$00
-    sta CIA2_TIMER_B_CONTROL
-    lda #50
-    sta CIA2_TIMER_A_LO                   ; Timer A latch
-    lda #$00
-    sta CIA2_TIMER_A_HI
-    lda #$81
-    sta CIA2_IRQ_CONTROL                  ; enable Timer A IRQ
-    lda #$01
-    sta CIA2_TIMER_A_CONTROL              ; Timer A is ready for the next phase
-    dec ENGINE_NMI_ACTIVE
-    pla
-    rti
-owner_done:
-    lda LOADER_STATUS
-    and #LOADER_STATUS_BUSY
-    beq clear_guard
-    lda #$00
-    sta CIA2_TIMER_A_CONTROL              ; do not let Timer A nest inside this owner
-    lda #100
-    sta CIA2_TIMER_B_LO                   ; one-shot delay, ~100 cycles
-    lda #$00
-    sta CIA2_TIMER_B_HI
-    lda #$02
-    sta CIA2_IRQ_CONTROL                  ; mask Timer B before arming it
-    lda #$82
-    sta CIA2_IRQ_CONTROL                  ; enable Timer B IRQ
-    lda #$01
-    sta ENGINE_NMI_TIMER_B_PENDING
-    lda #$09
-    sta CIA2_TIMER_B_CONTROL              ; start one-shot Timer B
-clear_guard:
-    lda #$00
-    sta ENGINE_NMI_ACTIVE
-    pla
-    tay
-    pla
-    tax
-    pla
-    rti                                   ; restore the handler's A/X/Y frame
 ```
 
-The KERNAL IRQ entry at `$EA81` saves A/X/Y before calling the `$0314` hook, so the raster handler uses `engine__irq__epilogue`. It acknowledges every VIC latch on both paths: sprite/collision latches can hold the IRQ line asserted even when the raster bit is clear. The KERNAL NMI entry at `$FE43` is only `SEI; JMP ($0318)`: it does **not** save registers, mask CIA sources, or acknowledge CIA flags. The NMI handler therefore pushes A before touching the re-entrancy guard, pushes X/Y only for the owner that runs a loader phase, reads CIA2 ICR to acknowledge the timer flag, and returns with `RTI`. Nested and Timer B entries restore only A because they never push X/Y; the owner restores all three. This keeps the stack balanced across hundreds of loader phases.
+Debug builds additionally write border colors (black before decode, yellow for
+raster work, light blue for another VIC source). Release builds emit no trace
+writes at all.
 
-The owner never restarts Timer A before it returns: doing so allowed a fresh Timer A NMI to win the owner check while the previous owner was still unwinding. Instead the owner stops both timers, arms one-shot Timer B, and records the software handoff in `ENGINE_NMI_TIMER_B_PENDING`. Timer B fires after the owner has returned; its NMI clears the handoff flag, restarts Timer A, and returns. Timer B is the only source allowed to re-arm Timer A. Both NMI flags are reset by `engine__refresh__init` so a warm start cannot inherit a stale handoff.
+The KERNAL IRQ entry at `$EA81` saves A/X/Y before calling the `$0314` hook, so
+the handler uses `engine__irq__epilogue`. It acknowledges every VIC latch on both
+paths: sprite/collision latches can hold the IRQ line asserted even when the
+raster bit is clear.
 
-Actual disk transfers happen asynchronously relative to the emitted sequence. A `Load` step must never copy sector bytes itself; `engine__loader__start` only publishes the one job descriptor and starts Timer A. CIA2 Timer A drives the IEC state machine only while a regular-backed job is active. Loader NMIs fire much more often than the raster, so the NMI handler also checks the VIC raster latch, decrements the refresh countdown, and acknowledges all VIC latches when needed. This cooperative service prevents the lower-priority raster IRQ from being postponed for the whole transfer; the normal `$0314` handler still owns refresh pacing whenever it gets the CPU.
+Loader progress is not interrupt work. `engine__refresh__wait` owns the yield
+point:
+
+```text
+engine__refresh__wait:
+    if remaining already 0: increment REFRESH_LATE_FRAMES (debug only)
+poll:
+    if remaining == 0: done
+    if remaining <= LOADER_SLACK_RESERVE_REFRESHES: spin until 0
+    else: jsr engine__loader__step
+    jmp poll
+done:
+    remaining = 4
+    rts
+```
+
+A frame is decoded first, then leftover refresh slack may run loader steps. At
+least one full refresh is reserved, so the longest decoder or loader overrun
+delays the next frame instead of dropping music or animation work. The cold-start
+`engine__loader__wait_loaded` bypasses this yield point and calls
+`engine__loader__step` directly until the job finishes.
 
 Receive polling follows KERNAL ACPTR: `ASL CIA2_DATA_PORT` leaves CLK in N and DATA in C, and DATA is latched with `ROR LOADER_IEC_BYTE` from that same read. Each wait uses an inline `DEX`/`BNE` countdown in X; calling `engine__loader__regular__timeout_tick` inside the bit loops added a JSR to every poll and missed short CLK edges, especially the eighth bit of a sector byte. The two-byte `LOADER_IEC_TIMEOUT_HI/LO` counter remains for the slower command/handshake phases.
 
@@ -770,8 +725,7 @@ Receive polling follows KERNAL ACPTR: `ASL CIA2_DATA_PORT` leaves CLK in N and D
 Acknowledgement rule:
 
 - Raster: writing `#$FF` to `VIC2_IRQ_STATUS` acknowledges every VIC latch. Writing only `#$80` can leave a pending sprite IRQ asserted and starve the main loop; writing `#$01` clears sprite 0 only.
-- CIA2: the `$0318` NMI handler reads `CIA2_IRQ_CONTROL` once at entry to acknowledge the timer flag. Writing `$01`/`$02` masks Timer A/B; writing `$81`/`$82` re-enables them. Timer A is continuous while a job is active; each owner NMI stops it and schedules one-shot Timer B, whose NMI restarts Timer A. The regular backend stops both timers and masks both sources on completion, error, and deinit.
-- The loader hook is only called from the NMI handler. The NMI's cooperative raster check only acknowledges an already-pending raster, so refresh still advances at most once per raster line.
+- CIA2: both timers are stopped and masked. `engine__refresh__init`, the regular backend init, failure, completion, and deinit all leave Timer A/B control at `$00` and the ICR mask at `#$03`. No timer flag needs acknowledging because no timer IRQ is enabled.
 
 ### 7.5 Condition provider
 
@@ -1251,10 +1205,10 @@ New tests:
 - [x] Update `builder::package_dev()` to master the planned resources.
 - [x] Add D64 read-back/BAM tests.
 
-### Phase 5 — regular IRQ DOS-sector loader
+### Phase 5 — polled DOS-sector loader
 - [x] Make the regular host-side IEC/U1 DOS-sector backend the default selected by `add_engine()`.
 - [x] Keep the deterministic stub backend available through explicit builder/test selection.
-- [x] Service the regular backend from bounded steps of the interrupt hooks (CIA2 Timer A NMI for IEC phases, raster IRQ for refresh) so frame playback continues during loading.
+- [x] Service the regular backend from bounded cooperative `step` calls in refresh slack (raster IRQ remains the only interrupt) so frame playback and music always keep their cadence.
 - [x] Add structural/CPU tests for backend selection, one-job continuity, and overlap of load and frame playback.
 - [ ] Validate real drive timing and tune `interleave` in a later hardware/VICE pass.
 - [ ] Add NTSC config if required.
@@ -1282,7 +1236,7 @@ New tests:
 | Add a `ResourceKind` byte to the PRG table | The sequence already knows whether it plays frames or hands bytes to the music driver; the loader only needs the physical range. Names in Rust constants/reports are enough for debugging. |
 | Reserve a high `0x80..` opcode namespace | Obsolete because there is no bytecode script. |
 | Byte-wise 16 KiB ring from `streaming.md` | More flexible but harder to prove slot safety; six named 4 KiB frame slots are deterministic and testable. |
-| One interrupt hook per source | Raster refresh uses `$0314`; CIA2 Timer A uses `$0318` because it is an NMI, so each handler owns its own acknowledgement. |
+| One interrupt hook | Raster refresh uses `$0314` and also services music first. The loader is ordinary main-loop work, so there is no second vector or acknowledgement path. |
 | Call `engine__refresh__wait` inside `WaitLoaded` | Adds four refreshes per poll and turns short waits into multi-frame stalls. |
 | Music at `$8000..$8FFF` | User-reserved layout puts music at `$A000..$BFFF` and all of `$4000..$9FFF` to frame resources. |
 | Generate `intro.rs` source text from the encoder | Useful later; first generate constants/resource data so the Rust sequence stays readable and Rust remains authoritative for layout. |
@@ -1315,7 +1269,7 @@ The intro becomes a **Rust-authored, emitted-assembly, resource-driven player**:
 - Frame resources use six 4 KiB slots across `$4000..$9FFF`.
 - Music uses `$A000..$BFFF` with ROM banked out.
 - `MasterPlanner` derives each `LoadRange` from the encoded resource size and generates a 7-byte-per-resource table containing only loader metadata, plus constants and the raw D64 sector image.
-- A raster IRQ hook owns frame pacing and a CIA2 Timer A NMI hook owns loader servicing. The default regular backend performs host-side IEC/U1 DOS-sector reads in bounded NMI steps while frame playback continues; a stub or future custom loader can be selected at build time.
+- A raster IRQ hook owns music and frame pacing. The default regular backend performs host-side IEC/U1 DOS-sector reads in bounded cooperative steps while frame playback continues; a stub or future custom loader can be selected at build time. A slow disk delays only the load, never the animation or music.
 - Future “until music is before …” and “until disk is turned” loops are implemented as label loops plus condition JSR calls.
 
 This keeps timing explicit and adjustable while preserving the frame-command format, evaluator, and compression work — without adding an unnecessary interpreter layer.

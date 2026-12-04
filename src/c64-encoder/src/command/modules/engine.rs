@@ -1,9 +1,3 @@
-use c64_assembler::{
-    builder::{ApplicationBuilder, FunctionBuilder, InstructionBuilder, ModuleBuilder},
-    Instructions, Module,
-};
-use c64_assembler_macro::function;
-
 use super::{
     Bank, BankBuilder, BlockScratchBuilder, CommandsLeft, Condition, ConditionBuilder, CurrentPTR, CurrentPtrMacros,
     DecodeU16Char, FramesLeft, Irq, Loader, LoaderBackend, LoaderBuilder, LoaderRegularBuilder, Refresh,
@@ -11,12 +5,23 @@ use super::{
     UpdateScreenBlocksDecoder,
 };
 use crate::command::{all_decoder_modules, DecoderModule};
+use c64_assembler::{
+    builder::{ApplicationBuilder, FunctionBuilder, InstructionBuilder, ModuleBuilder},
+    Instructions, Module,
+};
 
 pub trait EngineBuilder {
+    /// Install the release engine: no border trace writes and no debug counters.
     fn add_engine(&mut self) -> &mut Self;
+
+    /// Install the engine with the border trace enabled at build time.
+    fn add_engine_debug(&mut self) -> &mut Self;
 
     /// Install the engine with an explicitly selected loader backend.
     fn add_engine_with_loader<B: LoaderBackend>(&mut self) -> &mut Self;
+
+    /// Install a traced engine with an explicitly selected loader backend.
+    fn add_engine_with_loader_debug<B: LoaderBackend>(&mut self) -> &mut Self;
 }
 
 pub trait FramePlayBuilder {
@@ -41,60 +46,103 @@ impl EngineBuilder for ApplicationBuilder {
         self.add_engine_with_loader::<RegularLoaderBackend>()
     }
 
-    fn add_engine_with_loader<B: LoaderBackend>(&mut self) -> &mut Self {
-        self.define_address("CURRENT_PTR", 0xFE)
-            .define_address("SCREEN_CHAR_PTR", 0xFC)
-            .define_address("CHAR_DECODE_SRC_PTR", 0xFE)
-            .define_address("CHAR_DECODE_DST_PTR", 0x10)
-            .define_address("SCREEN_CHARS_PAGE0", 0x3000)
-            .define_address("SCREEN_CHARS_PAGE1", 0x3100)
-            .define_address("SCREEN_CHARS_PAGE2", 0x3200)
-            .define_address("SCREEN_CHARS_PAGE3", 0x3300)
-            .define_address("SCREEN_COLORS_PAGE0", 0xD800)
-            .define_address("SCREEN_COLORS_PAGE1", 0xD900)
-            .define_address("SCREEN_COLORS_PAGE2", 0xDA00)
-            .define_address("SCREEN_COLORS_PAGE3", 0xDB00)
-            .define_address("CHARSET_PTR_PAGE0", 0x2800)
-            .define_address("CHARSET_PTR_PAGE1", 0x2900)
-            .define_address("CHARSET_PTR_PAGE2", 0x2A00)
-            .define_address("CHARSET_PTR_PAGE3", 0x2B00)
-            .define_address("ENGINE_NMI_A", 0x3E33)
-            .define_address("SCRATCH_SPACE_00", 0xFB)
-            .add_block_scratch_addresses()
-            .add_refresh_addresses()
-            .add_frame_play_addresses()
-            .add_resource_addresses()
-            .add_loader_addresses()
-            .add_loader_regular_addresses()
-            .add_bank_addresses()
-            .add_condition_addresses()
-            .module(Engine::module())
-            .module(FramePlay::module())
-            .module(Irq::module())
-            .module(Resource::module())
-            .module(Loader::module())
-            .module(B::module())
-            .module(Bank::module())
-            .module(Condition::module())
-            .module(CurrentPTR::module())
-            .module(ScreenCharPTR::module())
-            .module(CommandsLeft::module())
-            .module(FramesLeft::module())
-            .module(Refresh::module())
-            .module(RefreshWaitN::module())
-            .module(DecodeU16Char::module())
-            .module(UpdateScreenBlocksDecoder::module());
-        for (_, module) in all_decoder_modules() {
-            self.module(module);
-        }
-        self
+    fn add_engine_debug(&mut self) -> &mut Self {
+        self.add_engine_with_loader_debug::<RegularLoaderBackend>()
     }
+
+    fn add_engine_with_loader<B: LoaderBackend>(&mut self) -> &mut Self {
+        install_engine::<B>(self, false)
+    }
+
+    fn add_engine_with_loader_debug<B: LoaderBackend>(&mut self) -> &mut Self {
+        install_engine::<B>(self, true)
+    }
+}
+
+fn install_engine<'a, B: LoaderBackend>(
+    builder: &'a mut ApplicationBuilder,
+    debug: bool,
+) -> &'a mut ApplicationBuilder {
+    builder
+        .define_address("CURRENT_PTR", 0xFE)
+        .define_address("SCREEN_CHAR_PTR", 0xFC)
+        .define_address("CHAR_DECODE_SRC_PTR", 0xFE)
+        .define_address("CHAR_DECODE_DST_PTR", 0x10)
+        .define_address("SCREEN_CHARS_PAGE0", 0x3000)
+        .define_address("SCREEN_CHARS_PAGE1", 0x3100)
+        .define_address("SCREEN_CHARS_PAGE2", 0x3200)
+        .define_address("SCREEN_CHARS_PAGE3", 0x3300)
+        .define_address("SCREEN_COLORS_PAGE0", 0xD800)
+        .define_address("SCREEN_COLORS_PAGE1", 0xD900)
+        .define_address("SCREEN_COLORS_PAGE2", 0xDA00)
+        .define_address("SCREEN_COLORS_PAGE3", 0xDB00)
+        .define_address("CHARSET_PTR_PAGE0", 0x2800)
+        .define_address("CHARSET_PTR_PAGE1", 0x2900)
+        .define_address("CHARSET_PTR_PAGE2", 0x2A00)
+        .define_address("CHARSET_PTR_PAGE3", 0x2B00)
+        .define_address("SCRATCH_SPACE_00", 0xFB)
+        .add_block_scratch_addresses()
+        .add_refresh_addresses()
+        .add_frame_play_addresses()
+        .add_resource_addresses()
+        .add_loader_addresses()
+        .add_loader_regular_addresses()
+        .add_bank_addresses()
+        .add_condition_addresses()
+        .module(Engine::module_with_debug(debug))
+        .module(FramePlay::module())
+        .module(Irq::module_with_debug(debug))
+        .module(Resource::module())
+        .module(Loader::module())
+        .module(B::module())
+        .module(Bank::module())
+        .module(Condition::module())
+        .module(CurrentPTR::module())
+        .module(ScreenCharPTR::module())
+        .module(CommandsLeft::module())
+        .module(FramesLeft::module())
+        .module(Refresh::module_with_debug(debug))
+        .module(RefreshWaitN::module())
+        .module(DecodeU16Char::module())
+        .module(UpdateScreenBlocksDecoder::module());
+    for (_, module) in all_decoder_modules() {
+        builder.module(module);
+    }
+    builder
 }
 
 pub struct Engine {}
 
-impl DecoderModule for Engine {
-    fn module() -> Module {
+impl Engine {
+    /// Build the engine. `debug` adds the decode border reset used by the
+    /// border trace; release builds contain no VIC border writes.
+    pub fn module_with_debug(debug: bool) -> Module {
+        let mut frame_process = InstructionBuilder::default();
+        if debug {
+            frame_process
+                .lda_imm(super::TRACE_COLOR_DECODE)
+                .comment("Reset the border before decoding so interrupt colors appear as bands.")
+                .sta_addr("VIC2_BORDER_COLOR");
+        }
+        frame_process
+            .jsr_addr("engine__commands_left__init")
+            .lda_imm(2)
+            .jsr_addr("engine__current_ptr__advance")
+            .label("engine__frame_commands__next")
+            .jsr_addr("engine__commands_left__is_zero")
+            .bne_addr("engine__frame_command__process")
+            .label("engine__frame__exit")
+            .comment("All commands in frame have been processed.")
+            .comment("Wait only for the refreshes still owed; the IRQ decremented the countdown")
+            .comment("while the frame was being decoded. Remaining slack is offered to the")
+            .comment("cooperative loader before the next frame boundary.")
+            .jsr_addr("engine__refresh__wait")
+            .rts()
+            .label("engine__frame_command__process")
+            .jsr_addr("engine__frame_command__switch")
+            .jsr_addr("engine__commands_left__decrease")
+            .jmp_addr("engine__frame_commands__next");
+
         ModuleBuilder::default()
             .name("engine")
             .function(
@@ -160,33 +208,30 @@ impl DecoderModule for Engine {
                     )
                     .build(),
             )
-            .function(function!(
-            name="engine__frame__process"
-            instructions!(
-                "Reset the border before decoding so interrupt colors appear as bands."
-                lda #$0
-                sta VIC2_BORDER_COLOR
-                jsr engine__commands_left__init
-                lda #$2
-                jsr engine__current_ptr__advance
-            engine__frame_commands__next:
-                jsr engine__commands_left__is_zero
-                bne engine__frame_command__process
-            engine__frame__exit:
-                "All commands in frame have been processed."
-                "Wait only for the refreshes still owed; the IRQ decremented the countdown"
-                "while the frame was being decoded."
-                jsr engine__refresh__wait
-                "TODO: flush shadow VIC2 registries here once commands use shadows."
-                rts
-
-            engine__frame_command__process:
-                jsr engine__frame_command__switch
-                jsr engine__commands_left__decrease
-                jmp engine__frame_commands__next
-
-                )
-            ))
+            .function(
+                FunctionBuilder::default()
+                    .name("engine__frame__process")
+                    .doc(&[
+                        "Decode every command in the current frame, then wait for the frame boundary.",
+                        "",
+                        "The refresh wait offers leftover slack to the cooperative loader. No disk",
+                        "work runs during decode, and no NMI can preempt the raster/music path.",
+                    ])
+                    .instructions(frame_process.build())
+                    .build(),
+            )
+            .function(
+                FunctionBuilder::default()
+                    .name("engine__music__tick")
+                    .doc(&[
+                        "Real-time music hook called first by the raster IRQ.",
+                        "",
+                        "There is no music driver yet, so the default hook returns immediately.",
+                        "A future driver replaces this function or jumps through its own vector.",
+                    ])
+                    .instructions(InstructionBuilder::default().rts().build())
+                    .build(),
+            )
             .function(
                 FunctionBuilder::default()
                     .name("engine__play")
@@ -226,6 +271,12 @@ impl DecoderModule for Engine {
                     .build(),
             )
             .build()
+    }
+}
+
+impl DecoderModule for Engine {
+    fn module() -> Module {
+        Self::module_with_debug(false)
     }
 }
 

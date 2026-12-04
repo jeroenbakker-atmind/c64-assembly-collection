@@ -309,6 +309,7 @@ pub struct IntroBuilder {
     blobs: Vec<(String, Vec<u8>)>,
     planner_config: Option<MasterPlannerConfig>,
     extra_prgs: Vec<(String, Vec<u8>)>,
+    debug: bool,
 }
 
 impl IntroBuilder {
@@ -350,6 +351,15 @@ impl IntroBuilder {
         self
     }
 
+    /// Emit the border trace used to diagnose interrupt ownership.
+    ///
+    /// Release builds must not call this: when the flag is left off, the
+    /// generated engine contains no `$D020` writes and no debug counters.
+    pub fn enable_debug(mut self) -> Self {
+        self.debug = true;
+        self
+    }
+
     pub fn script<F>(self, script: F) -> Result<IntroBuild, IntroError>
     where
         F: FnOnce(&IntroResources, &mut IntroScript) -> Result<(), IntroError>,
@@ -362,6 +372,7 @@ impl IntroBuilder {
             blobs,
             planner_config,
             extra_prgs,
+            debug,
         } = self;
 
         let mut planner = match planner_config {
@@ -408,7 +419,7 @@ impl IntroBuilder {
         plan.allocate_slots(&sequence)?;
         plan.annotate_timing(&sequence);
 
-        let application = build_application(&plan, &sequence, &entry_label)?;
+        let application = build_application(&plan, &sequence, &entry_label, debug)?;
         application.validate()?;
         let prg = ProgramGenerator::default().generate(application)?;
         let program_end = prg
@@ -442,6 +453,7 @@ impl Intro {
             blobs: Vec::new(),
             planner_config: None,
             extra_prgs: Vec::new(),
+            debug: false,
         }
     }
 }
@@ -524,7 +536,12 @@ fn frame_resource_from_plan(plan: &ResourcePlan, id: ResourceId) -> Result<Frame
 
 /// Builds `main`, `intro_sequence`, `resource_data`, the legacy `engine_data`
 /// placeholder, and the engine modules installed by `add_engine()`.
-fn build_application(plan: &ResourcePlan, sequence: &Sequence, entry_label: &str) -> Result<Application, IntroError> {
+fn build_application(
+    plan: &ResourcePlan,
+    sequence: &Sequence,
+    entry_label: &str,
+    debug: bool,
+) -> Result<Application, IntroError> {
     let sequence_instructions = SequenceEmitter::new(plan).emit(sequence)?;
 
     let main = ModuleBuilder::default()
@@ -568,13 +585,17 @@ fn build_application(plan: &ResourcePlan, sequence: &Sequence, entry_label: &str
         builder.define_address(name, *value);
     }
 
-    Ok(builder
+    builder
         .module(main)
         .module(sequence_module)
         .module(resource_module)
-        .module(legacy_stream_placeholder)
-        .add_engine()
-        .build()?)
+        .module(legacy_stream_placeholder);
+    let builder = if debug {
+        builder.add_engine_debug()
+    } else {
+        builder.add_engine()
+    };
+    Ok(builder.build()?)
 }
 
 #[cfg(test)]
@@ -601,8 +622,13 @@ mod tests {
     }
 
     fn facade_build(act1: &DemoBuilder, act2: &DemoBuilder) -> IntroBuild {
-        Intro::new("intro_main")
-            .drive_ready_refreshes(DEFAULT_DRIVE_READY_REFRESHES)
+        facade_build_with_debug(act1, act2, false)
+    }
+
+    fn facade_build_with_debug(act1: &DemoBuilder, act2: &DemoBuilder, debug: bool) -> IntroBuild {
+        let builder = Intro::new("intro_main").drive_ready_refreshes(DEFAULT_DRIVE_READY_REFRESHES);
+        let builder = if debug { builder.enable_debug() } else { builder };
+        builder
             .resource("act1", act1)
             .resource("act2", act2)
             .script(|resources, script| {
@@ -705,7 +731,7 @@ mod tests {
     #[test]
     fn facade_emits_sequence_assembly_and_resource_table() {
         let build = facade_build(&demo_with_frames(3), &demo_with_frames(1));
-        let application = build_application(&build.plan, &build.sequence, "intro_main").unwrap();
+        let application = build_application(&build.plan, &build.sequence, "intro_main", false).unwrap();
         application.validate().unwrap();
         let source = DasmGenerator::default().generate(application.clone()).unwrap();
 

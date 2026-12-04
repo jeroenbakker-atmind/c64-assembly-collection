@@ -11,6 +11,9 @@ pub const LOADER_STATUS_ERROR: u8 = 0b0000_0100;
 
 /// A backend provides the implementation of the backend hooks called by the
 /// shared `engine__loader__*` entry points.
+///
+/// `engine__loader__backend__step` advances at most one bounded slice of the
+/// transfer. It is called from the main loop only, never from an interrupt.
 pub trait LoaderBackend {
     fn module() -> Module;
 }
@@ -27,7 +30,6 @@ impl LoaderBuilder for ApplicationBuilder {
             .define_address("LOADER_REMAINING", 0x84)
             .define_address("LOADER_ERROR", 0x86)
             .define_address("LOADER_STUB_SRC", 0x8C)
-            .define_address("LOADER_UNTHROTTLED", 0x3E3F)
     }
 }
 
@@ -38,6 +40,11 @@ impl LoaderBuilder for ApplicationBuilder {
 /// wait-required latch here. Backend selection happens in Rust when the
 /// application is built; both backends expose the same entry points to the
 /// emitted sequence.
+///
+/// The loader is a cooperative state machine. `engine__loader__step` is called
+/// from the frame wait when refresh slack remains, and from `wait_loaded` in a
+/// tight loop during cold start. No loader work runs from the raster IRQ and
+/// there is no loader NMI, so animation and music always outrank the disk.
 pub struct Loader {}
 
 impl DecoderModule for Loader {
@@ -65,7 +72,6 @@ impl DecoderModule for Loader {
                             .sta_addr("LOADER_ERROR")
                             .sta_addr("LOADER_STUB_SRC")
                             .sta_addr_offs("LOADER_STUB_SRC", 1)
-                            .sta_addr("LOADER_UNTHROTTLED")
                             .jsr_addr("engine__loader__backend__init")
                             .rts()
                             .build(),
@@ -76,11 +82,11 @@ impl DecoderModule for Loader {
                 FunctionBuilder::default()
                     .name("engine__loader__start")
                     .doc(&[
-                        "Publish a single asynchronous load request.",
+                        "Publish a single load request.",
                         "",
                         "A = resource id. The resource table supplies the destination and exact",
-                        "payload size. This routine returns immediately; the selected backend",
-                        "completes the transfer through `engine__loader__on_irq`.",
+                        "payload size. This routine only prepares the backend; the transfer",
+                        "advances through `engine__loader__step` from the main loop.",
                     ])
                     .instructions(
                         InstructionBuilder::default()
@@ -104,20 +110,28 @@ impl DecoderModule for Loader {
             )
             .function(
                 FunctionBuilder::default()
-                    .name("engine__loader__on_irq")
+                    .name("engine__loader__step")
                     .doc(&[
-                        "Advance the one active load through the selected backend.",
+                        "Advance the one active load by one bounded backend slice.",
                         "",
-                        "The regular backend performs a bounded slice of its IEC/U1 state",
-                        "machine here; the stub backend copies a preloaded image.",
+                        "Idle loads return immediately. The regular backend runs exactly one IEC",
+                        "phase; the stub backend copies the preloaded image. This is the only",
+                        "way disk work enters the runtime, and callers invoke it from the main",
+                        "loop after the frame has been decoded.",
                     ])
                     .instructions(
                         InstructionBuilder::default()
+                            .label("engine__loader__step")
                             .lda_addr("LOADER_STATUS")
                             .and_imm(LOADER_STATUS_BUSY)
-                            .beq_addr("engine__loader__on_irq__idle")
-                            .jsr_addr("engine__loader__backend__on_irq")
-                            .label("engine__loader__on_irq__idle")
+                            .beq_addr("engine__loader__step__idle")
+                            .comment("A loader slice bit-bangs the bus; keep the raster IRQ out until it ends.")
+                            .comment("The slice is short enough to delay a refresh by well under one frame.")
+                            .php()
+                            .sei()
+                            .jsr_addr("engine__loader__backend__step")
+                            .plp()
+                            .label("engine__loader__step__idle")
                             .rts()
                             .build(),
                     )
@@ -140,32 +154,27 @@ impl DecoderModule for Loader {
                 FunctionBuilder::default()
                     .name("engine__loader__wait_loaded")
                     .doc(&[
-                        "Spin until the in-flight load reaches a terminal state.",
+                        "Drive the in-flight load until it reaches a terminal state.",
                         "",
-                        "This only polls the status byte; it never clears a latch or re-arms a load.",
-                        "While it waits, nothing is being decoded, so the loader runs at full speed:",
-                        "there is no playback to protect and a throttled load would only hurt startup.",
-                        "Returns C=0 on success and C=1 when DONE|ERROR was observed. The emitter",
-                        "branches the failure case to its abort block instead of playing partial data.",
+                        "Cold start has no animation to protect, so this calls the step routine",
+                        "back-to-back instead of waiting for refresh slack. It never re-arms a",
+                        "load or clears a latch. Returns C=0 on success and C=1 when DONE|ERROR",
+                        "was observed. The emitter branches the failure case to its abort block",
+                        "instead of playing partial data.",
                     ])
                     .instructions(
                         InstructionBuilder::default()
-                            .lda_imm(1)
-                            .sta_addr("LOADER_UNTHROTTLED")
                             .label("engine__loader__wait_loaded__next")
+                            .jsr_addr("engine__loader__step")
                             .lda_addr("LOADER_STATUS")
                             .and_imm(LOADER_STATUS_DONE)
                             .beq_addr("engine__loader__wait_loaded__next")
                             .lda_addr("LOADER_STATUS")
                             .and_imm(LOADER_STATUS_ERROR)
                             .bne_addr("engine__loader__wait_loaded__error")
-                            .lda_imm(0)
-                            .sta_addr("LOADER_UNTHROTTLED")
                             .clc()
                             .rts()
                             .label("engine__loader__wait_loaded__error")
-                            .lda_imm(0)
-                            .sta_addr("LOADER_UNTHROTTLED")
                             .sec()
                             .rts()
                             .build(),
@@ -183,7 +192,6 @@ impl DecoderModule for Loader {
                             .sta_addr("LOADER_STATUS")
                             .sta_addr("LOADER_REMAINING")
                             .sta_addr_offs("LOADER_REMAINING", 1)
-                            .sta_addr("LOADER_UNTHROTTLED")
                             .lda_imm(LOADER_STATUS_DONE)
                             .sta_addr("LOADER_STATUS")
                             .rts()

@@ -1,10 +1,33 @@
-# Refresh-safe streaming during regular-loader disk reads — Proposal
+# Refresh-safe streaming during regular-loader disk reads — Design
+
+## 0. Priority inversion replan (implemented)
+
+The first implementation tried to keep the CIA2 Timer A NMI loader and throttle
+receives inside it. That still let disk work preempt the raster/music path and
+caused audible and visible stutter. The implemented design inverts ownership:
+
+- Animation and music own the frame path. `engine__irq__handler` services the
+  music tick first, then refresh accounting.
+- The raster IRQ is the only interrupt the engine installs. There is no loader
+  NMI and no CIA2 timer interrupt.
+- `engine__loader__step` is ordinary main-loop work. `engine__refresh__wait`
+  calls it only after the current frame is decoded and only while more than
+  `LOADER_SLACK_RESERVE_REFRESHES` refreshes remain. Disk progress is therefore
+  best effort; a slow drive makes the loader take longer, never the animation.
+- `engine__loader__wait_loaded` still drives `engine__loader__step` directly in
+  an unthrottled cold-start spin, because no playback is owed then.
+- Border tracing and `REFRESH_LATE_FRAMES` exist only when `Intro::enable_debug()`
+  selects the debug engine; release assembly contains no trace writes.
+
+Sections below record the research that led here. Where they describe the old
+loader NMI, budget, or stolen-refresh counters, section 0 and the current code
+are authoritative.
 
 ## 1. Goal
 
-Keep animation pacing predictable while the regular loader reads sectors, and make any remaining stall visible at build time and runtime.
+Keep animation pacing predictable while the regular loader reads sectors, and make any remaining stall visible at build time and debug runtime.
 
-This proposal does **not** replace the regular loader, add drive code, call KERNAL serial routines from the NMI handler, or add a runtime bytecode interpreter. `Sequence`/`SequenceStep` still emit ordinary 6502 assembly. The loader remains the host-side CIA2 Timer A NMI bit-banger; raster refresh remains the once-per-frame `$0314` IRQ.
+This design does **not** add drive code, call KERNAL serial routines from an interrupt, or add a runtime bytecode interpreter. `Sequence`/`SequenceStep` still emit ordinary 6502 assembly. The loader is a host-side IEC bit-banger advanced by cooperative main-loop steps; raster refresh remains the once-per-frame `$0314` IRQ.
 
 ## 2. Current behaviour (research findings)
 
@@ -33,15 +56,19 @@ done:
 
 The completion check happens **once per whole previous part**, not once per displayed frame. The largest authored part is 100 frames (`intro.rs:37-38`; builder output shows `act2_p0 frames=100`), so a load that completes early can still wait ~8 s before the new resource is used. Conversely, if the transfer is slower than `frames * 80 ms`, the loop exits late and `wait_loaded` blocks.
 
-### 2.2 NMI work steals decode time
+### 2.2 Interrupt-driven loader work steals decode and music time (superseded)
 
-CIA2 Timer A fires roughly every 50 µs while a job is active (`src/c64-encoder/src/command/modules/loader_regular.rs:42-45,107,381-403`). Every owner NMI runs one bounded loader phase (`src/c64-encoder/src/command/modules/irq.rs:55-84`). Several phases contain inline polling loops inside the handler (send EOI ack at `loader_regular.rs:1118-1158`, bit/byte ACK waits at `1230-1236,1267-1277`, receive CLK/DATA waits at `1350-1411`, turnaround at `1454-1464`). Since NMI outranks the raster IRQ and the KERNAL NMI entry is only `SEI; JMP ($0318)` (`irq.rs:9-14`), those cycles are unavailable to frame decoding.
-
-The cooperative raster service already present at `irq.rs:63-72` means loader NMIs can decrement `engine__refresh__remaining` when the VIC raster latch is set. That avoids most starvation, but it has no counter: a postponed or lost raster interval is invisible.
+The original loader ran from a CIA2 Timer A NMI roughly every 50 µs while a job
+was active. Each owner NMI ran one bounded loader phase, and several phases
+contained inline polling loops. Because NMI outranks the raster IRQ and the
+KERNAL NMI entry is only `SEI; JMP ($0318)`, those cycles were unavailable to
+frame decoding and the music tick. Per-refresh throttling reduced but did not
+remove the preemption, which is why section 0 removes the loader interrupt
+altogether.
 
 ### 2.3 The refresh model deliberately absorbs slow frames
 
-`REFRESHES_PER_FRAME = 4` (`src/c64-encoder/src/command/modules/refresh.rs:8-9`). `engine__refresh__on_refresh` decrements a saturating byte (`refresh.rs:47-66`), and `engine__refresh__wait` polls it and reloads 4 (`refresh.rs:182-201`). A frame that decodes in more than four refreshes simply gets displayed longer; no debt is recorded (`.designs/refresh-rate.md:114-119,402`; `.designs/scripted-sequence.md:1071-1074`). This is correct pacing, but it means NMI overhead directly lowers effective fps.
+`REFRESHES_PER_FRAME = 4` (`src/c64-encoder/src/command/modules/refresh.rs:8-9`). `engine__refresh__on_refresh` decrements a saturating byte (`refresh.rs:47-66`), and `engine__refresh__wait` polls it and reloads 4 (`refresh.rs:182-201`). A frame that decodes in more than four refreshes simply gets displayed longer; no debt is recorded. This is correct pacing. The cooperative loader now runs only in leftover slack, so disk work no longer lowers effective fps.
 
 ### 2.4 Build-time timing is computed but not shown
 
@@ -94,29 +121,40 @@ Implementation notes:
 
 This removes the "load finished but we keep showing stale frames" window without skipping frames of the previous animation. The post-completion switch can wait until the end of the current pass, but that wait is bounded by the authored `frames` budget rather than an arbitrary whole-part replay.
 
-### 3.2 Make refresh starvation observable
+### 3.2 Make refresh starvation observable without loader preemption
 
-Two runtime counters are initialized by `engine__init` and readable by VICE/tests:
+`REFRESH_LATE_FRAMES` (`$3E39`) exists only in debug builds. It is incremented at
+the top of `engine__refresh__wait` when `engine__refresh__remaining` is already
+0, which counts frames whose decode consumed the whole four-refresh budget. It is
+not a loader metric: the loader cannot postpone a refresh because it runs in
+slack rather than an interrupt.
 
-- `REFRESH_LATE_FRAMES` (`$3E39`): incremented at the top of `engine__refresh__wait` when `engine__refresh__remaining` is already 0. This counts frames whose decode consumed the whole four-refresh budget, which is exactly the case where loader NMI overhead lowered effective fps.
-- `REFRESH_STOLEN_REFRESHES` (`$3E3A`): incremented on the cooperative NMI path at `irq.rs:63-72` when a pending VIC raster latch is serviced there. A nonzero value means the maskable raster IRQ was postponed by loader NMIs.
+Debug builds also trace the raster handler with sticky border colors: black for
+decode, yellow for raster work, and light blue for another VIC source. The border
+is reset to black at the start of each decoded frame, so the bands remain visible
+without becoming permanent state. Release builds emit none of these writes.
 
-The implemented budget adds three nearby state bytes and a bypass:
+There is no `LOADER_PHASES_LEFT`, `LOADER_PHASE_SKIPS`, `LOADER_PAUSED`,
+`LOADER_UNTHROTTLED`, or `REFRESH_STOLEN_REFRESHES` state. The cooperative step
+is enabled purely by the build-emitted call site:
 
-- `LOADER_PHASES_LEFT` (`$3E3C`): receive phases still allowed in the current refresh.
-- `LOADER_PHASE_SKIPS` (`$3E3D`): receives deferred because the budget was already spent.
-- `LOADER_PAUSED` (`$3E3E`): set when budget exhaustion stops the loader timers; the next raster refresh restarts Timer A.
-- `LOADER_UNTHROTTLED` (`$3E3F`): set by blocking `wait_loaded`, so a cold-start load bypasses the receive budget while no playback is running.
+```text
+engine__refresh__wait:
+  if remaining already 0: increment late counter (debug only)
+  while remaining != 0:
+    if remaining <= LOADER_SLACK_RESERVE_REFRESHES: spin until 0
+    else: jsr engine__loader__step
+  remaining = 4
+```
 
-Only `LOADER_IEC_STATE_RECV` consumes the budget. Command and send phases run unbounded because their timeout loops count NMI phases; throttling them would stretch a single timeout from milliseconds to seconds. `LOADER_PHASES_PER_REFRESH` is 2: four receives can occupy a whole refresh once the drive's bit clock is included, so two is the first value that leaves measurable decode time.
-
-Both handlers write sticky border colors at each decision point: black for decode, yellow for raster work, light blue for another VIC source, light red for raster work stolen by an NMI, purple for NMI entry, red for a loader phase, green for a refused receive, orange for the Timer B handoff, brown for a nested NMI, and medium grey for an idle NMI. The border is reset to black at the start of each decoded frame, so the bands remain visible without becoming permanent state.
+`engine__loader__wait_loaded` loops `engine__loader__step` until DONE or ERROR,
+so a cold-start load is never limited by playback slack.
 
 `SEQUENCE_REMAINING_LO/HI` (`$3E37/$3E38`) hold the 16-bit replay budget used by the per-frame `StreamPart` loop. `SEQUENCE_LOAD_DONE` (`$3E3B`) latches completion so the switch happens only at a pass boundary.
 
 Do **not** add debt/catch-up logic: it would make frame times uneven and conflict with the agreed saturating countdown design. These counters are for observability and build/test thresholds only.
 
-`ENGINE_NMI_ACTIVE` remains only the NMI re-entrancy guard. Do not add a `LOADER_WAIT_REQUIRED` runtime latch; single-job discipline remains build-time validation.
+Do not add a `LOADER_WAIT_REQUIRED` runtime latch; single-job discipline remains build-time validation.
 
 ### 3.3 Make blocking waits explicit and error-aware
 
@@ -151,13 +189,13 @@ In `SequenceEmitter::validate` (`emit.rs:293-404`):
    - loader completes in the middle of an N-frame pass: all N frames of that pass still play before the switch;
    - loader completes at a pass boundary: the switch happens without another replay pass;
    - loader ERROR: abort path runs, no frame is played from the failed resource;
-   - `engine__refresh__late_frames` and `stolen_refreshes` counters behave as specified.
+   - `engine__refresh__late_frames` stays 0 in a representative paced stream; loader-busy frames do not add to it beyond the decode cost.
 3. `cargo run --quiet --bin builder` output contains the timing table with a `Boot` row and non-placeholder margins for streamed parts.
 4. Full VICE verification without `-warp`, launched through the real `mk.sh` path. Take one timing sample per fresh launch; the monitor may save a screenshot with `screenshot "<file>" 2` and resume with `x`, but paused time must not be used as timing proof. Confirm:
    - animation advances while each non-first part loads;
    - no `LOADING` state remains;
    - deinit restores `$D018=$15` and the BASIC prompt;
-   - border bands show decode, raster, loader, and budget-skip states;
+   - debug border bands show decode and raster work; release builds show none;
    - screenshot crops still match `resources/render/001/...` at representative frames.
 5. Commit only after that no-warp launcher proof passes. Do not push.
 
@@ -166,7 +204,7 @@ In `SequenceEmitter::validate` (`emit.rs:293-404`):
 Do not revisit previously reverted or prohibited experiments as part of this work:
 
 - swapping `$80`/`$40` input masks, changing the `$C7` base port, asserting EOI at send `phase0`, ATN-first handoff, or adding an extra post-ACK pulse;
-- re-arming Timer A before the owner `RTI`, or changing Timer A/B latches to `$14`/40;
+- re-arming CIA2 Timer A/B or reintroducing a loader NMI;
 - stable-read double `cmp CIA2_DATA_PORT`, or `ASL VIC2_IRQ_STATUS`;
 - leaving the VICE remote monitor paused during loading, or polling repeatedly without resuming (it halts the CPU and distorts timing). One screenshot-and-resume sample is fine for visual inspection; timing runs should take a single sample per launch.
 

@@ -22,11 +22,12 @@ const IEC_ERROR: u8 = 0b0000_1000;
 const IEC_RELEASE_ATN: u8 = 0b0001_0000;
 const IEC_RELEASE_ALL: u8 = 0b0010_0000;
 
-/// State that receives one complete sector byte per Timer A NMI.
+/// State that receives one complete sector byte per loader step.
 ///
 /// This is the only long phase: a receive polls the drive's bit clock, so it can
-/// occupy the CPU for milliseconds. The per-refresh loader budget gates this
-/// state and lets every command/send phase run at the normal NMI cadence.
+/// occupy the CPU for milliseconds. The frame wait offers loader steps only after
+/// decode and while a full refresh is still reserved, so playback keeps its
+/// cadence even when a receive overruns the slack.
 pub const LOADER_IEC_STATE_RECV: u8 = 13;
 
 /// CIA2 port output bits. The serial drivers invert the line: writing a one
@@ -46,25 +47,24 @@ const IN_DATA: u8 = 0b1000_0000;
 /// written zero so VICE releases the CLK/DATA line drivers.
 const PORT_KERNAL_BASE: u8 = 0b0000_0111;
 
-/// Timer A period. At ~1 MHz this is 100 cycles / 25 us, short enough to keep
-/// IEC bit timing valid while still yielding the CPU between phases.
-pub const IEC_TIMER_LATCH_LO: u8 = 50;
-const IEC_TIMER_LATCH_HI: u8 = 0;
+/// Approximate busy-wait between polled loader phases.
+///
+/// The old backend ran one phase per CIA2 Timer A NMI (~50 us) purely for
+/// pacing. Polling keeps the same pacing without owning an interrupt: each step
+/// waits out roughly one timer period before touching the bus. A receive byte
+/// is dominated by the drive's bit clock, so this delay is negligible there;
+/// it matters for the command settle windows, which are counted in phases.
+const LOADER_STEP_DELAY: u8 = 10;
 
 /// KERNAL's ISOURA holds CLK low for about 1 ms before accepting the first
-/// listener acknowledgement. Each phase includes the NMI handler, so twenty
-/// Timer A periods are roughly one millisecond in practice.
+/// listener acknowledgement. Each phase includes one loader step, so twenty
+/// ≈50 us delays are roughly one millisecond in practice.
 const IEC_SEND_SETTLE_PHASES: u8 = 20;
 
 /// KERNAL waits about 1 ms after UNLISTEN before asserting ATN for the next
 /// command. The 1541 is still completing the previous job during that gap, so
 /// reasserting ATN too early makes it miss the next LISTEN byte.
 const IEC_ATN_RELEASE_SETTLE_PHASES: u8 = 40;
-
-/// Timer B delay between Timer A phases. Starting Timer B only after the owner
-/// has finished its loader phase means its NMI arrives after the owner's RTI,
-/// so no new phase can begin while an earlier NMI frame is still unwinding.
-pub const TIMER_B_REARM_DELAY: u8 = 100;
 
 pub trait LoaderRegularBuilder {
     fn add_loader_regular_addresses(&mut self) -> &mut Self;
@@ -105,18 +105,18 @@ impl LoaderRegularBuilder for ApplicationBuilder {
 
 /// Default regular loader backend.
 ///
-/// The C64 drives the standard IEC bus directly from a CIA2 Timer A NMI: no
-/// KERNAL serial routine is called from the handler and no 1541 drive code is
-/// uploaded. Channel 2 is allocated once with `#2`; each sector is fetched
-/// with `U1:2,0,track,sector`, and exactly 256 bytes are read back. Only the
-/// payload bytes still owed by the resource are copied to its destination.
+/// The C64 drives the standard IEC bus directly from the cooperative loader
+/// step: no KERNAL serial routine is called from an interrupt and no 1541 drive
+/// code is uploaded. Channel 2 is allocated once with `#2`; each sector is
+/// fetched with `U1:2,0,track,sector`, and exactly 256 bytes are read back. Only
+/// the payload bytes still owed by the resource are copied to its destination.
 ///
-/// One bounded IEC step runs per timer NMI (~50 us): a handshake phase for
-/// commands and a complete byte handshake for receive data. The main thread
-/// keeps decoding frames and the music hook keeps running while the transfer
-/// is in flight. ATN, EOI, turnaround, and byte handshakes follow the polarity
-/// and LSB-first order of the KERNAL serial routines. Real-drive timing and
-/// the final interleave remain a hardware/VICE tuning pass.
+/// One bounded IEC step runs whenever the main loop has refresh slack: a
+/// handshake phase for commands and a complete byte handshake for receive data.
+/// The main thread keeps decoding frames and the music hook keeps running while
+/// the transfer is in flight. ATN, EOI, turnaround, and byte handshakes follow
+/// the polarity and LSB-first order of the KERNAL serial routines. Real-drive
+/// timing and the final interleave remain a hardware/VICE tuning pass.
 pub struct RegularLoaderBackend {}
 
 impl LoaderBackend for RegularLoaderBackend {
@@ -138,7 +138,7 @@ impl LoaderBackend for RegularLoaderBackend {
                         "Configure CIA2 for host-side standard serial and release all lines.",
                         "",
                         "Bits 0-5 are outputs (VIC bank and serial); bits 6-7 are the CLK/DATA",
-                        "inputs. Timer A is stopped here and started only for an active job.",
+                        "inputs. Both timers are stopped and masked here: loading is polled.",
                     ])
                     .instructions(
                         InstructionBuilder::default()
@@ -189,7 +189,7 @@ impl LoaderBackend for RegularLoaderBackend {
                             .lda_imm(0)
                             .sta_addr("LOADER_IEC_INDEX")
                             .sta_addr("LOADER_IEC_FLAGS")
-                            .comment("Prepare the first byte before arming the timer; otherwise an NMI can interrupt prepare_send.")
+                            .comment("Prepare the first byte before the first step so no interrupt path can race it.")
                             .lda_addr("LOADER_IEC_BUFFER_OPEN")
                             .bne_addr("engine__loader__backend__start__reuse")
                             .jsr_addr("engine__loader__regular__prepare_listen_buffer")
@@ -200,7 +200,6 @@ impl LoaderBackend for RegularLoaderBackend {
                             .sta_addr("LOADER_IEC_SETTLE")
                             .jsr_addr("engine__loader__regular__prepare_listen_command")
                             .label("engine__loader__backend__start__armed")
-                            .jsr_addr("engine__loader__regular__enable_timer")
                             .rts()
                             .build(),
                     )
@@ -208,7 +207,7 @@ impl LoaderBackend for RegularLoaderBackend {
             )
             .function(
                 FunctionBuilder::default()
-                    .name("engine__loader__backend__on_irq")
+                    .name("engine__loader__backend__step")
                     .doc(&["Run one bounded IEC phase of the regular U1 state machine."])
                     .instructions(
                         InstructionBuilder::default()
@@ -385,25 +384,21 @@ impl LoaderBackend for RegularLoaderBackend {
             )
             .function(
                 FunctionBuilder::default()
-                    .name("engine__loader__regular__enable_timer")
+                    .name("engine__loader__regular__step_delay")
                     .doc(&[
-                        "Start CIA2 Timer A as a ~50 us periodic source for IEC steps.",
+                        "Burn roughly one Timer A period between polled command phases.",
                         "",
-                        "CRA bit 3 is one-shot, so it stays clear; bit 0 starts the reload timer.",
+                        "Receive phases are paced by the drive's own bit clock and skip this",
+                        "delay. Command and turnaround phases used to be spaced by a timer",
+                        "interrupt; polling must provide the same settle time explicitly or the",
+                        "1541 can miss a handshake edge.",
                     ])
                     .instructions(
                         InstructionBuilder::default()
-                            .lda_imm(0)
-                            .sta_addr("CIA2_TIMER_A_CONTROL")
-                            .lda_imm(IEC_TIMER_LATCH_LO)
-                            .sta_addr("CIA2_TIMER_A_LO")
-                            .lda_imm(IEC_TIMER_LATCH_HI)
-                            .sta_addr("CIA2_TIMER_A_HI")
-                            .lda_addr("CIA2_IRQ_CONTROL")
-                            .lda_imm(0b1000_0001)
-                            .sta_addr("CIA2_IRQ_CONTROL")
-                            .lda_imm(0b0000_0001)
-                            .sta_addr("CIA2_TIMER_A_CONTROL")
+                            .ldy_imm(LOADER_STEP_DELAY)
+                            .label("engine__loader__regular__step_delay__next")
+                            .dey()
+                            .bne_addr("engine__loader__regular__step_delay__next")
                             .rts()
                             .build(),
                     )
@@ -522,9 +517,9 @@ impl LoaderBackend for RegularLoaderBackend {
                 FunctionBuilder::default()
                     .name("engine__loader__regular__recv_phase")
                     .doc(&[
-                        "Receive one complete sector byte in a single bounded NMI phase.",
+                        "Receive one complete sector byte in a single bounded loader step.",
                         "",
-                        "IEC bit edges are much shorter than one Timer A period, so the host polls",
+                        "IEC bit edges are much shorter than one pacing delay, so the host polls",
                         "CLK and latches DATA while CLK is high, matching KERNAL ACPTR at $EE13.",
                         "A long CLK-high wait is EOI, acknowledged with a DATA pulse before the",
                         "final byte.",
@@ -1122,7 +1117,7 @@ fn send_phase() -> Instructions {
         .lda_addr("LOADER_IEC_FLAGS")
         .and_imm(IEC_EOI)
         .beq_addr(&format!("{label}__phase2_data"))
-        .comment("EOI ack is a short DATA-low pulse; complete the whole handshake in this NMI.")
+        .comment("EOI ack is a short DATA-low pulse; complete the whole handshake in this step.")
         .lda_imm(255)
         .sta_addr("LOADER_IEC_TIMEOUT")
         .label(&format!("{label}__eoi_high1_poll"))
@@ -1271,7 +1266,7 @@ fn send_phase() -> Instructions {
         .jsr_addr("engine__loader__regular__line")
         .dec_addr("LOADER_IEC_BIT")
         .bne_addr(&format!("{label}__phase8_more"))
-        .comment("The end-of-byte DATA ack can be shorter than one timer phase, so poll it here.")
+        .comment("The end-of-byte DATA ack can be shorter than one pacing step, so poll it here.")
         .lda_imm(255)
         .sta_addr("LOADER_IEC_TIMEOUT")
         .label(&format!("{label}__phase9_poll"))
@@ -1351,7 +1346,7 @@ fn recv_phase() -> Instructions {
         .beq_addr(&start)
         .jmp_addr(&unexpected)
         .label(&start)
-        .comment("One NMI receives one complete byte; X is the only loop counter so polling stays tight.")
+        .comment("One step receives one complete byte; X is the only loop counter so polling stays tight.")
         .comment("Release CLK while keeping the previous byte's DATA ACK asserted.")
         .jsr_addr("engine__loader__regular__release_clk")
         .ldx_imm(255);
@@ -1431,7 +1426,7 @@ fn recv_phase() -> Instructions {
         .jsr_addr("engine__loader__regular__line")
         .jmp_addr(&complete);
     b.label(&normal_end)
-        .comment("Keep DATA asserted until the next NMI releases CLK and waits for CLK-high.")
+        .comment("Keep DATA asserted until the next step releases CLK and waits for CLK-high.")
         .jmp_addr(&complete);
     b.label(&unexpected).rts();
     b.label(&fail).jsr_addr("engine__loader__regular__fail").rts();
@@ -1446,6 +1441,7 @@ fn turnaround_phase() -> Instructions {
     let wait = format!("{label}__wait");
     InstructionBuilder::default()
         .label(label)
+        .jsr_addr("engine__loader__regular__step_delay")
         .lda_addr("LOADER_IEC_PHASE")
         .bne_addr(&wait)
         .comment("KERNAL TKATN: assert DATA, release ATN, release CLK, then wait for CLK.")
@@ -1460,7 +1456,7 @@ fn turnaround_phase() -> Instructions {
         .sta_addr("LOADER_IEC_PHASE")
         .lda_imm(255)
         .sta_addr("LOADER_IEC_TIMEOUT")
-        .comment("The drive's turnaround CLK pulse lasts ~68 cycles; poll inside this NMI.")
+        .comment("The drive's turnaround CLK pulse lasts ~68 cycles; poll inside this step.")
         .label(&wait)
         .lda_addr("CIA2_DATA_PORT")
         .and_imm(IN_CLK)
