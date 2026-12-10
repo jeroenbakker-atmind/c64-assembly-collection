@@ -1,5 +1,6 @@
 use c64_assembler::Module;
 use clear_screen_chars::ClearScreenChars;
+use goto::GotoFrame;
 use partial_update_text_mode::PartialUpdateTextModeScreen;
 use set_border_color::SetBorderColor;
 use set_palette4::SetPalette4;
@@ -12,6 +13,7 @@ use update_text_mode_screen::UpdateTextModeScreen;
 use crate::encoder::Encoder;
 
 pub mod clear_screen_chars;
+pub mod goto;
 pub mod modules;
 pub mod partial_update_text_mode;
 pub mod set_border_color;
@@ -40,6 +42,8 @@ pub const UPDATE_SCREEN_BLOCKS_COL_2X5: u8 = 41;
 pub const UPDATE_SCREEN_BLOCKS_COL_4X5: u8 = 42;
 pub const UPDATE_SCREEN_BLOCKS_ROW_4X4: u8 = 43;
 pub const UPDATE_SCREEN_BLOCKS_COL_4X4: u8 = 44;
+/// Generated entry records only: replace `CURRENT_PTR` after the record.
+pub const GOTO: u8 = 45;
 
 #[derive(Debug, Clone)]
 pub enum Command {
@@ -52,6 +56,7 @@ pub enum Command {
     PartialUpdateTextModeScreen(PartialUpdateTextModeScreen),
     UpdateScreenCharsRLE(UpdateScreenCharsRLE),
     UpdateScreenBlocks(UpdateScreenBlocks),
+    Goto(GotoFrame),
 }
 
 impl Command {
@@ -67,6 +72,7 @@ impl Command {
             Command::PartialUpdateTextModeScreen(_) => PARTIAL_UPDATE_TEXT_MODE_SCREEN,
             Command::UpdateScreenCharsRLE(_) => UPDATE_SCREEN_CHARS_RLE,
             Command::UpdateScreenBlocks(block) => block.kind.opcode(),
+            Command::Goto(_) => GOTO,
         }
     }
 }
@@ -83,6 +89,7 @@ impl Encoder for Command {
             Command::PartialUpdateTextModeScreen(partial_update_text_mode) => partial_update_text_mode.byte_size(),
             Command::UpdateScreenCharsRLE(update_screen_chars_rle) => update_screen_chars_rle.byte_size(),
             Command::UpdateScreenBlocks(update_screen_blocks) => update_screen_blocks.byte_size(),
+            Command::Goto(goto) => goto.byte_size(),
         };
         command_size + size_of::<u8>()
     }
@@ -101,6 +108,7 @@ impl Encoder for Command {
             }
             Command::UpdateScreenCharsRLE(update_screen_chars_rle) => update_screen_chars_rle.encode(encoded_data),
             Command::UpdateScreenBlocks(update_screen_blocks) => update_screen_blocks.encode(encoded_data),
+            Command::Goto(goto) => goto.encode(encoded_data),
         }
     }
 }
@@ -118,6 +126,7 @@ pub fn all_decoder_modules() -> Vec<(u8, Module)> {
         (UPDATE_TEXT_MODE_SCREEN, UpdateTextModeScreen::module()),
         (PARTIAL_UPDATE_TEXT_MODE_SCREEN, PartialUpdateTextModeScreen::module()),
         (UPDATE_SCREEN_CHARS_RLE, UpdateScreenCharsRLE::module()),
+        (GOTO, modules::Goto::module()),
     ];
     modules.extend(
         BlockKind::ALL

@@ -322,6 +322,73 @@ pub fn decode_block_payload(kind: BlockKind, payload: &[u8], offset: &mut usize,
     }
 }
 
+/// Checked variant of [`decode_block_payload`].
+///
+/// Returns `None` when the payload ends early or a computed cell lies outside
+/// the screen. The evaluator uses this so arbitrary/opaque resource bytes can
+/// be rejected without panicking.
+pub fn try_decode_block_payload(
+    kind: BlockKind,
+    payload: &[u8],
+    offset: &mut usize,
+    screen: &mut [u8; SCREEN_CHARS],
+) -> Option<()> {
+    let mut cursor = *offset;
+    let take = |cursor: &mut usize| -> Option<u8> {
+        let value = *payload.get(*cursor)?;
+        *cursor += 1;
+        Some(value)
+    };
+
+    let outer_bitmap = (0..kind.outer_bytes())
+        .map(|_| take(&mut cursor))
+        .collect::<Option<Vec<u8>>>()?;
+    for (outer_byte, band_present) in outer_bitmap.iter().enumerate() {
+        for bit in 0..8 {
+            let outer_index = outer_byte * 8 + bit;
+            if outer_index >= kind.outer_bands() {
+                break;
+            }
+            if band_present & (1 << bit) == 0 {
+                continue;
+            }
+            let inner_bitmap = (0..kind.inner_bytes())
+                .map(|_| take(&mut cursor))
+                .collect::<Option<Vec<u8>>>()?;
+            for (inner_byte_index, inner_byte) in inner_bitmap.iter().enumerate() {
+                for inner_bit in 0..8 {
+                    let inner_index = inner_byte_index * 8 + inner_bit;
+                    if inner_index >= kind.inner_bands() || inner_byte & (1 << inner_bit) == 0 {
+                        continue;
+                    }
+                    let mask = (0..kind.mask_bytes())
+                        .map(|_| take(&mut cursor))
+                        .collect::<Option<Vec<u8>>>()?;
+                    for cell in 0..kind.cell_count() {
+                        if mask[cell / 8] & (1 << (cell % 8)) == 0 {
+                            continue;
+                        }
+                        let dx = cell % kind.width();
+                        let dy = cell / kind.width();
+                        let (x, y) = if kind.column_first() {
+                            (outer_index * kind.width() + dx, inner_index * kind.height() + dy)
+                        } else {
+                            (inner_index * kind.width() + dx, outer_index * kind.height() + dy)
+                        };
+                        let target = y * SCREEN_WIDTH + x;
+                        let value = take(&mut cursor)?;
+                        let slot = screen.get_mut(target)?;
+                        *slot = value;
+                    }
+                }
+            }
+        }
+    }
+
+    *offset = cursor;
+    Some(())
+}
+
 impl Encoder for UpdateScreenBlocks {
     fn byte_size(&self) -> usize {
         self.kind.outer_bytes()

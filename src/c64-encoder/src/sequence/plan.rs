@@ -4,10 +4,20 @@ use std::fmt;
 use c64::create_disk::MasteredRange;
 
 use crate::builder::demo::DemoBuilder;
+use crate::command::{goto::GotoFrame, Command};
+use crate::encoder::{
+    transition::{build_absolute_entry, build_bridge, native_frame_is_safe},
+    Encoder,
+};
+use crate::evaluator::{evaluate_records, split_frame_records};
 
 use super::model::{Sequence, SequenceStep};
-use super::report::{annotate_timing, ResourceReport, TimingStatus};
-use super::resources::{DiskLocation, DiskResource, LoadRange, ResourceId, ResourceRegion, SlotId};
+use super::report::{annotate_timing, EntryReport, ResourceReport, TimingStatus};
+use super::resolver::resolve_entries;
+use super::resources::{
+    BridgeStrategy, DiskLocation, DiskResource, EntryKey, EntryRecord, FrameLayout, FrameRange, FrameSource,
+    FrameState, LoadRange, Predecessor, ResourceId, ResourceRegion, SlotId,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct MasterPlannerConfig {
@@ -23,6 +33,22 @@ pub struct MasterPlannerConfig {
     pub sector_fixed_overhead_ms: u16,
     pub refreshes_per_frame: u8,
     pub safety_margin_frames: u8,
+    /// Strategy selection for generated transition records.
+    pub transition_strategy: TransitionStrategy,
+    /// Allow the state-independent fallback when neither A nor B is safe.
+    pub allow_absolute_entry: bool,
+}
+
+/// How the finalizer chooses between the two bridge strategies.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum TransitionStrategy {
+    /// Pick the smaller available strategy, preferring input-aligned on ties.
+    #[default]
+    Auto,
+    /// Force the input-aligned strategy.
+    InputAligned,
+    /// Force the output-aligned strategy.
+    OutputAligned,
 }
 
 impl Default for MasterPlannerConfig {
@@ -39,6 +65,8 @@ impl Default for MasterPlannerConfig {
             sector_fixed_overhead_ms: 8,
             refreshes_per_frame: 4,
             safety_margin_frames: 2,
+            transition_strategy: TransitionStrategy::Auto,
+            allow_absolute_entry: false,
         }
     }
 }
@@ -179,6 +207,10 @@ pub enum PlanError {
     SectorCountOverflow(String),
     SlotExhausted(String),
     InvalidSlotLifetime(String),
+    MissingFrameLayout(String),
+    AmbiguousEntry(String),
+    UnsafeEntry(String),
+    Evaluation(String),
 }
 
 impl fmt::Display for PlanError {
@@ -198,10 +230,21 @@ impl fmt::Display for PlanError {
             PlanError::InvalidSlotLifetime(message) => {
                 write!(f, "invalid frame slot lifetime: {message}")
             }
+            PlanError::MissingFrameLayout(message) => {
+                write!(f, "frame layout is unavailable: {message}")
+            }
+            PlanError::AmbiguousEntry(message) => {
+                write!(f, "ambiguous playback entry: {message}")
+            }
+            PlanError::UnsafeEntry(message) => {
+                write!(f, "no safe transition for {message}")
+            }
+            PlanError::Evaluation(message) => {
+                write!(f, "evaluation failed: {message}")
+            }
         }
     }
 }
-
 impl std::error::Error for PlanError {}
 
 /// Immutable assembler constants emitted alongside the sequence.
@@ -236,6 +279,7 @@ pub struct MasterPlanner {
     constants: BTreeMap<String, u16>,
     frame_resource_index: usize,
     blob_offset: usize,
+    finalized: bool,
 }
 
 impl MasterPlanner {
@@ -258,6 +302,7 @@ impl MasterPlanner {
             constants,
             frame_resource_index: 0,
             blob_offset: 0,
+            finalized: false,
         })
     }
 
@@ -312,18 +357,21 @@ impl MasterPlanner {
             )));
         }
 
+        let frame = FrameRange {
+            first: first_frame,
+            last: last_frame,
+            act,
+        };
+        let frame_source = build_frame_source(&name, frame.frame_count(), &encoded_bytes, self.config.slot_size)?;
         let resource = DiskResource {
             id: self.next_id()?,
             name,
             encoded_bytes,
-            frame: Some(super::resources::FrameRange {
-                first: first_frame,
-                last: last_frame,
-                act,
-            }),
+            frame: Some(frame),
             dest,
             slot: Some(slot),
             slot_count: required_slots as u8,
+            frame_source: Some(frame_source),
         };
         let id = resource.id;
         self.resources.push(resource);
@@ -356,6 +404,7 @@ impl MasterPlanner {
             dest,
             slot: None,
             slot_count: 0,
+            frame_source: None,
         };
         let id = resource.id;
         self.resources.push(resource);
@@ -408,6 +457,19 @@ impl MasterPlanner {
             .and_then(|resource| resource.frame.as_ref())
             .map(|frame| frame.frame_count())
             .ok_or_else(|| PlanError::InvalidResource(format!("no frame range for {name}")))
+    }
+
+    /// Frame range metadata for a resource id, before a plan is built.
+    pub fn frame_range_by_id(&self, id: ResourceId) -> Option<FrameRange> {
+        self.resources
+            .iter()
+            .find(|resource| resource.id == id)
+            .and_then(|resource| resource.frame)
+    }
+
+    /// Borrow a registered resource by id.
+    pub fn resource(&self, id: ResourceId) -> Option<&DiskResource> {
+        self.resources.iter().find(|resource| resource.id == id)
     }
 
     pub fn build(&self) -> Result<ResourcePlan, PlanError> {
@@ -476,8 +538,220 @@ impl MasterPlanner {
             sector_image,
             constants: GeneratedConstants { values: constants },
             reports,
+            entries: self.collect_entry_reports(),
             config: self.config,
         })
+    }
+
+    fn collect_entry_reports(&self) -> Vec<EntryReport> {
+        let mut entries = Vec::new();
+        for resource in &self.resources {
+            let Some(source) = resource.frame_source.as_ref() else {
+                continue;
+            };
+            for (key, entry) in &source.entries {
+                let from_name = match key.from {
+                    Predecessor::Boot => None,
+                    Predecessor::Frame { resource: id, .. } => self
+                        .resources
+                        .iter()
+                        .find(|item| item.id == id)
+                        .map(|item| item.name.clone()),
+                };
+                entries.push(EntryReport {
+                    target: key.target,
+                    target_name: resource.name.clone(),
+                    target_offset: key.offset,
+                    from: key.from,
+                    from_name,
+                    strategy: entry.strategy,
+                    bytes: entry.bytes.len() as u16,
+                    offset: entry.offset,
+                });
+            }
+        }
+        entries
+    }
+
+    /// Resolve the sequence and generate every transition record.
+    ///
+    /// This must run after the script has been lowered to a `Sequence` and
+    /// before [`Self::build`]. It mutates the sequence so the emitter and slot
+    /// allocator see resolved entry modes and peeled loop bodies.
+    pub fn finalize_resources(&mut self, sequence: &mut Sequence) -> Result<(), PlanError> {
+        if self.finalized {
+            return Err(PlanError::InvalidResource(
+                "finalize_resources called twice".to_string(),
+            ));
+        }
+
+        let edges = resolve_entries(sequence, &self.resources)?;
+        let mut generated = Vec::with_capacity(edges.len());
+
+        for key in edges {
+            let record = self.build_entry(&key)?;
+            generated.push((key, record));
+        }
+
+        for (key, record) in generated {
+            let resource = self
+                .resources
+                .iter_mut()
+                .find(|resource| resource.id == key.target)
+                .ok_or_else(|| PlanError::InvalidResource(format!("unknown resource id {}", key.target)))?;
+            let offset = u16::try_from(resource.encoded_bytes.len())
+                .map_err(|_| PlanError::InvalidResource(format!("{}: payload exceeds 65535 bytes", resource.name)))?;
+            let source = resource
+                .frame_source
+                .as_mut()
+                .ok_or_else(|| PlanError::MissingFrameLayout(format!("{} has no frame source", resource.name)))?;
+            source.entries.insert(
+                key,
+                EntryRecord {
+                    bytes: record.bytes.clone(),
+                    offset,
+                    strategy: record.strategy,
+                },
+            );
+            resource.encoded_bytes.extend_from_slice(&record.bytes);
+        }
+
+        for resource in &mut self.resources {
+            if resource.frame.is_none() {
+                continue;
+            }
+            let slot_size = self.config.slot_size as usize;
+            let required = (resource.encoded_bytes.len() + slot_size - 1) / slot_size;
+            if required > self.config.slot_count as usize {
+                return Err(PlanError::OutOfMemory(format!(
+                    "{}: {} bytes needs {required} of {} frame slots after transition records",
+                    resource.name,
+                    resource.encoded_bytes.len(),
+                    self.config.slot_count
+                )));
+            }
+            resource.slot_count = required as u8;
+        }
+
+        self.finalized = true;
+        Ok(())
+    }
+
+    /// Build one transition record for an edge. Returns the encoded record and
+    /// the chosen strategy.
+    fn build_entry(&self, key: &EntryKey) -> Result<GeneratedEntry, PlanError> {
+        let target = find_resource(&self.resources, key.target)?;
+        let layout = target.layout().ok_or_else(|| {
+            PlanError::MissingFrameLayout(format!(
+                "{} is played at frame offset {} from a non-sequential state but has no native layout",
+                target.name, key.offset
+            ))
+        })?;
+        let index = key.offset as usize;
+        if index >= layout.records.len() {
+            return Err(PlanError::InvalidResource(format!(
+                "{} has no frame at offset {}",
+                target.name, key.offset
+            )));
+        }
+        let target_input = &layout.states[index];
+        let target_output = &layout.states[index + 1];
+        let next_offset = layout.frame_offsets[index + 1];
+
+        let predecessor = match key.from {
+            Predecessor::Boot => None,
+            Predecessor::Frame { resource, frame } => {
+                let source = find_resource(&self.resources, resource)?;
+                let source_layout = source.layout().ok_or_else(|| {
+                    PlanError::MissingFrameLayout(format!(
+                        "{} precedes {} but has no native layout",
+                        source.name, target.name
+                    ))
+                })?;
+                let state = source_layout.states.get(frame as usize).ok_or_else(|| {
+                    PlanError::InvalidResource(format!("{} has no state for frame {}", source.name, frame))
+                })?;
+                Some(state)
+            }
+        };
+
+        let input_record = if let Some(from) = predecessor {
+            native_frame_is_safe(target_input, target_output)
+                .then(|| build_bridge(from, target_input))
+                .flatten()
+                .map(|bridge| {
+                    encode_entry_record(&bridge.commands, Some(&layout.records[index]), key.target, next_offset)
+                })
+        } else {
+            None
+        };
+
+        let output_record = if let Some(from) = predecessor {
+            build_bridge(from, target_output)
+                .map(|bridge| encode_entry_record(&bridge.commands, None, key.target, next_offset))
+        } else {
+            None
+        };
+
+        let chosen = match self.config.transition_strategy {
+            TransitionStrategy::InputAligned => input_record
+                .map(|bytes| GeneratedEntry {
+                    bytes,
+                    strategy: BridgeStrategy::InputAligned,
+                })
+                .ok_or_else(|| unsafe_entry(key, "input-aligned"))?,
+            TransitionStrategy::OutputAligned => output_record
+                .map(|bytes| GeneratedEntry {
+                    bytes,
+                    strategy: BridgeStrategy::OutputAligned,
+                })
+                .ok_or_else(|| unsafe_entry(key, "output-aligned"))?,
+            TransitionStrategy::Auto => match (input_record, output_record) {
+                (Some(input), Some(output)) => {
+                    if input.len() <= output.len() {
+                        GeneratedEntry {
+                            bytes: input,
+                            strategy: BridgeStrategy::InputAligned,
+                        }
+                    } else {
+                        GeneratedEntry {
+                            bytes: output,
+                            strategy: BridgeStrategy::OutputAligned,
+                        }
+                    }
+                }
+                (Some(input), None) => GeneratedEntry {
+                    bytes: input,
+                    strategy: BridgeStrategy::InputAligned,
+                },
+                (None, Some(output)) => GeneratedEntry {
+                    bytes: output,
+                    strategy: BridgeStrategy::OutputAligned,
+                },
+                (None, None) => {
+                    if !self.config.allow_absolute_entry {
+                        return Err(unsafe_entry(key, "either strategy"));
+                    }
+                    let bridge = build_absolute_entry(target_output);
+                    GeneratedEntry {
+                        bytes: encode_entry_record(&bridge, None, key.target, next_offset),
+                        strategy: BridgeStrategy::Absolute,
+                    }
+                }
+            },
+        };
+
+        if chosen.bytes.len() > self.config.slot_size as usize {
+            return Err(PlanError::OutOfMemory(format!(
+                "transition {} -> {}@{} is {} bytes, slot is {}",
+                describe_predecessor(key.from),
+                target.name,
+                key.offset,
+                chosen.bytes.len(),
+                self.config.slot_size
+            )));
+        }
+        Ok(chosen)
     }
 
     fn next_id(&self) -> Result<ResourceId, PlanError> {
@@ -499,6 +773,115 @@ impl MasterPlanner {
     }
 }
 
+struct GeneratedEntry {
+    bytes: Vec<u8>,
+    strategy: BridgeStrategy,
+}
+
+/// Assemble one transition record: `u16 command_count`, bridge commands,
+/// optionally the native frame's command bytes, then the final `GOTO`.
+fn encode_entry_record(
+    bridge: &[Command],
+    native_record: Option<&[u8]>,
+    target: ResourceId,
+    next_offset: u16,
+) -> Vec<u8> {
+    let native_command_count = native_record
+        .map(|record| u16::from_le_bytes([record[0], record[1]]))
+        .unwrap_or(0);
+    let command_count = bridge.len() as u16 + native_command_count + 1;
+
+    let mut bytes = Vec::new();
+    bytes.extend_from_slice(&command_count.to_le_bytes());
+    for command in bridge {
+        let size = command.byte_size();
+        let start = bytes.len();
+        bytes.resize(start + size, 0);
+        command.encode(&mut bytes[start..]);
+    }
+    if let Some(record) = native_record {
+        bytes.extend_from_slice(&record[2..]);
+    }
+
+    let goto = Command::Goto(GotoFrame {
+        resource: target,
+        offset: next_offset,
+    });
+    let size = goto.byte_size();
+    let start = bytes.len();
+    bytes.resize(start + size, 0);
+    goto.encode(&mut bytes[start..]);
+    bytes
+}
+
+fn unsafe_entry(key: &EntryKey, wanted: &str) -> PlanError {
+    PlanError::UnsafeEntry(format!(
+        "{} -> target {} at offset {} has no safe {wanted} bridge",
+        describe_predecessor(key.from),
+        key.target,
+        key.offset
+    ))
+}
+
+fn describe_predecessor(predecessor: Predecessor) -> String {
+    match predecessor {
+        Predecessor::Boot => "boot".to_string(),
+        Predecessor::Frame { resource, frame } => format!("resource {resource} frame {frame}"),
+    }
+}
+
+/// Parse a registered payload into a native frame layout when possible.
+/// A payload that does not walk as exactly `frame_count` well-formed records is
+/// kept opaque. Opaque resources can only be played at offset 0 and cannot
+/// participate in a transition.
+fn build_frame_source(
+    name: &str,
+    frame_count: u16,
+    encoded_bytes: &[u8],
+    slot_size: u16,
+) -> Result<FrameSource, PlanError> {
+    let records = match split_frame_records(encoded_bytes, frame_count) {
+        Ok(records) => records,
+        Err(_) => return Ok(FrameSource::default()),
+    };
+
+    let mut frame_offsets = Vec::with_capacity(records.len() + 1);
+    let mut cursor = 0usize;
+    for (index, record) in records.iter().enumerate() {
+        if record.len() > slot_size as usize {
+            return Err(PlanError::OutOfMemory(format!(
+                "{name} frame {} is {} bytes, slot is {}",
+                index + 1,
+                record.len(),
+                slot_size
+            )));
+        }
+        let offset = u16::try_from(cursor)
+            .map_err(|_| PlanError::InvalidResource(format!("{name}: payload exceeds 65535 bytes")))?;
+        frame_offsets.push(offset);
+        cursor += record.len();
+    }
+    let end = u16::try_from(cursor)
+        .map_err(|_| PlanError::InvalidResource(format!("{name}: payload exceeds 65535 bytes")))?;
+    frame_offsets.push(end);
+
+    let states = evaluate_records(&records)
+        .map_err(|error| PlanError::Evaluation(format!("{name}: {error}")))?
+        .iter()
+        .map(FrameState::from_state)
+        .collect();
+
+    Ok(FrameSource {
+        layout: Some(FrameLayout {
+            frame_count,
+            records,
+            frame_offsets,
+            states,
+        }),
+        entries: BTreeMap::new(),
+    })
+}
+
 pub fn symbol_name(name: &str) -> String {
     name.chars()
         .map(|c| {
@@ -518,6 +901,7 @@ pub struct ResourcePlan {
     pub sector_image: Vec<[u8; 256]>,
     pub constants: GeneratedConstants,
     pub reports: Vec<ResourceReport>,
+    pub entries: Vec<EntryReport>,
     pub config: MasterPlannerConfig,
 }
 
@@ -537,6 +921,63 @@ impl ResourcePlan {
             .and_then(|resource| resource.frame.as_ref())
             .unwrap_or_else(|| panic!("no frame range for resource {name}"))
             .frame_count()
+    }
+
+    /// Byte offset of native 0-based frame `offset` of `resource`.
+    ///
+    /// Opaque resources expose only offset 0, which is the start of their
+    /// payload. Offset `frame_count` is the end sentinel and resolves to the
+    /// native payload length.
+    pub fn frame_offset(&self, resource: ResourceId, offset: u16) -> Result<u16, PlanError> {
+        let resource = self
+            .resources
+            .iter()
+            .find(|item| item.id == resource)
+            .ok_or_else(|| PlanError::InvalidResource(format!("unknown resource id {resource}")))?;
+        match resource.layout() {
+            Some(layout) => {
+                if offset as usize > layout.frame_count as usize {
+                    return Err(PlanError::InvalidResource(format!(
+                        "{} has no frame offset {offset}",
+                        resource.name
+                    )));
+                }
+                layout.frame_offsets.get(offset as usize).copied().ok_or_else(|| {
+                    PlanError::InvalidResource(format!("{} frame offsets are incomplete", resource.name))
+                })
+            }
+            None if offset == 0 => Ok(0),
+            None => Err(PlanError::MissingFrameLayout(format!(
+                "{} is opaque and cannot be played at frame offset {offset}",
+                resource.name
+            ))),
+        }
+    }
+
+    /// Byte offset of the generated entry record for `key`.
+    pub fn entry_offset(&self, key: &EntryKey) -> Result<u16, PlanError> {
+        self.resources
+            .iter()
+            .find(|resource| resource.id == key.target)
+            .and_then(|resource| resource.frame_source.as_ref())
+            .and_then(|source| source.entries.get(key))
+            .map(|entry| entry.offset)
+            .ok_or_else(|| {
+                PlanError::InvalidResource(format!(
+                    "entry record for target {} offset {} was not generated",
+                    key.target, key.offset
+                ))
+            })
+    }
+
+    /// Strategy chosen for reporting and diagnostics.
+    pub fn entry_strategy(&self, key: &EntryKey) -> Option<BridgeStrategy> {
+        self.resources
+            .iter()
+            .find(|resource| resource.id == key.target)
+            .and_then(|resource| resource.frame_source.as_ref())
+            .and_then(|source| source.entries.get(key))
+            .map(|entry| entry.strategy)
     }
 
     pub fn value(&self, name: &str) -> u16 {
@@ -762,7 +1203,8 @@ fn allocate_slots_in_steps(
                     )));
                 }
             }
-            SequenceStep::RepeatCount { body, .. } | SequenceStep::RepeatUntil { body, .. } => {
+            SequenceStep::RepeatCount { prelude, body, .. } | SequenceStep::RepeatUntil { prelude, body, .. } => {
+                allocate_slots_in_steps(resources, prelude, free, live, assigned, retired, true)?;
                 allocate_slots_in_steps(resources, body, free, live, assigned, retired, true)?;
             }
             SequenceStep::Init | SequenceStep::WaitLoaded | SequenceStep::WaitRefreshes(_) | SequenceStep::End => {}

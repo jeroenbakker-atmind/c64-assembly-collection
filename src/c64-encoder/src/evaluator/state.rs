@@ -5,6 +5,10 @@ use c64_colors::colors::{Color, SRGB};
 pub struct State {
     pub charset: CharSet,
     pub text_screen: TextScreen,
+    /// Last authored `SET_PALETTE4` colours, if the stream wrote one.
+    pub palette: Option<[Color; 4]>,
+    /// Current border colour, if the stream wrote one.
+    pub border: Option<Color>,
 }
 
 impl State {
@@ -15,6 +19,52 @@ impl State {
     }
     pub fn reset(&mut self) {
         self.charset.reset();
+    }
+}
+
+/// Visual state of a frame, used by the build-time bridge generator.
+///
+/// `states[0]` of a resource is the decoder's boot state: blank screen, the
+/// `CharSet::default()` placeholder glyphs, and no palette/border writes.
+/// Resources that are transition targets should establish their full charset
+/// and palette in frame 1 so later states are complete.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FrameState {
+    /// Text-mode screen chars, exactly `TextScreen::screen_chars`.
+    pub screen: [u8; 1000],
+    /// Decoded 8x8 glyph per charset slot.
+    pub charset: [u64; 256],
+    /// Last authored four-colour palette.
+    pub palette: Option<[Color; 4]>,
+    /// Current border colour.
+    pub border: Option<Color>,
+}
+
+impl FrameState {
+    pub fn from_state(state: &State) -> Self {
+        Self {
+            screen: state.text_screen.screen_chars,
+            charset: state.charset.chars,
+            palette: state.palette,
+            border: state.border,
+        }
+    }
+}
+
+impl State {
+    /// Build an evaluator state from a [`FrameState`]. Used by bridge tests and
+    /// by `evaluate_records_from`.
+    pub fn from_frame_state(frame: &FrameState) -> Self {
+        let mut charset = CharSet::default();
+        charset.chars = frame.charset;
+        Self {
+            charset,
+            text_screen: TextScreen {
+                screen_chars: frame.screen,
+            },
+            palette: frame.palette,
+            border: frame.border,
+        }
     }
 }
 
@@ -46,6 +96,15 @@ impl CharSet {
     }
     pub fn mark_used(&mut self, index: u8) {
         self.is_used[index as usize] = true;
+    }
+    pub fn glyph(&self, index: u8) -> u64 {
+        self.chars[index as usize]
+    }
+    pub fn glyphs(&self) -> &[u64; 256] {
+        &self.chars
+    }
+    pub fn used(&self, index: u8) -> bool {
+        self.is_used[index as usize]
     }
 }
 

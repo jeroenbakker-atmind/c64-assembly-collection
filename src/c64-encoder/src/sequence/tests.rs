@@ -1,8 +1,16 @@
 use std::collections::HashSet;
 
 use c64_assembler::{instruction::operation::Operation, memory::address_mode::AddressMode, Instructions};
+use c64_colors::colors::Color;
 
-use crate::builder::{demo::DemoBuilder, frame::FrameBuilder};
+use crate::{
+    builder::{demo::DemoBuilder, frame::FrameBuilder},
+    command::{
+        update_chars::{UpdateChar, UpdateCharsU16Encoded},
+        GOTO,
+    },
+    sequence::{BridgeStrategy, EntryKey, EntryMode, PlanError, Predecessor, SequenceStep, TransitionStrategy},
+};
 
 use super::{
     model::{Condition, Sequence},
@@ -688,4 +696,450 @@ fn slot_allocator_rejects_lifetime_changes_inside_loops() {
         .repeat_count(2, |body| body.recycle(plan.id("chunk0")))
         .end();
     assert!(plan.allocate_slots(&sequence).is_err());
+}
+
+fn demo_with_screen_fills(fills: &[u8]) -> DemoBuilder {
+    let mut demo = DemoBuilder::default();
+    for fill in fills {
+        let mut frame = FrameBuilder::default();
+        frame.update_text_mode_screen(crate::command::update_text_mode_screen::UpdateTextModeScreen::filled(
+            *fill,
+        ));
+        demo.frame(frame.build());
+    }
+    demo
+}
+
+/// Drop the final four-byte `GOTO` so the remaining bridge can be evaluated as
+/// a plain frame record.
+fn strip_goto(mut bytes: Vec<u8>) -> Vec<u8> {
+    let count = u16::from_le_bytes([bytes[0], bytes[1]]);
+    bytes[0..2].copy_from_slice(&(count - 1).to_le_bytes());
+    bytes.truncate(bytes.len() - 4);
+    bytes
+}
+
+#[test]
+fn non_sequential_play_generates_an_entry_record() {
+    let mut planner = MasterPlanner::with_defaults().unwrap();
+    let id = planner
+        .add_demo_resource(1, "act", &demo_with_screen_fills(&[0x20, 0x21, 0x22]))
+        .unwrap();
+    let mut sequence = Sequence::new("intro")
+        .init()
+        .load(id)
+        .wait_loaded()
+        .play(id, 0, 3)
+        .play(id, 0, 1)
+        .end();
+
+    planner.finalize_resources(&mut sequence).unwrap();
+    let plan = planner.build().unwrap();
+
+    assert_eq!(plan.entries.len(), 1);
+    let entry = &plan.entries[0];
+    assert_eq!(entry.target, id);
+    assert_eq!(entry.target_offset, 0);
+    assert_eq!(
+        entry.from,
+        super::resources::Predecessor::Frame { resource: id, frame: 3 }
+    );
+
+    let resource = &plan.resources[id as usize];
+    let layout = resource.layout().unwrap();
+    // The entry is appended after the native payload.
+    assert_eq!(
+        entry.offset as usize,
+        layout.frame_offsets[layout.frame_count as usize] as usize
+    );
+    assert_eq!(
+        plan.entry_offset(&super::resources::EntryKey {
+            target: id,
+            offset: 0,
+            from: entry.from,
+        })
+        .unwrap(),
+        entry.offset
+    );
+
+    // Decode the bridge (without the GOTO) from the predecessor state and
+    // verify it lands exactly on frame 1's output.
+    let record = resource.frame_source.as_ref().unwrap().entries.values().next().unwrap();
+    let bridge = strip_goto(record.bytes.clone());
+    let source = crate::evaluator::state::State::from_frame_state(&layout.states[3]);
+    let states = crate::evaluator::evaluate_records_from(source, &[bridge]).unwrap();
+    assert_eq!(
+        crate::evaluator::state::FrameState::from_state(&states[0]),
+        layout.states[1]
+    );
+}
+
+/// A cheap demo whose frames differ only in border colour. Each record is
+/// exactly `u16 command_count + opcode + colour` = 3 bytes, which keeps
+/// resolver tests fast while still giving every frame a distinct state.
+fn demo_with_border_colors(count: usize) -> DemoBuilder {
+    let colors = Color::all();
+    let mut demo = DemoBuilder::default();
+    for index in 0..count {
+        let mut frame = FrameBuilder::default();
+        frame.set_border_color(colors[index % colors.len()]);
+        demo.frame(frame.build());
+    }
+    demo
+}
+
+fn demo_with_slot_zero_glyph(glyph: u64) -> DemoBuilder {
+    let mut demo = DemoBuilder::default();
+    let mut frame = FrameBuilder::default();
+    frame.update_charmap_u16(UpdateCharsU16Encoded {
+        chars: vec![UpdateChar { char: 0, data: glyph }],
+    });
+    demo.frame(frame.build());
+    demo
+}
+
+#[test]
+fn resolver_assigns_entries_for_the_motivating_script() {
+    let mut planner = MasterPlanner::with_defaults().unwrap();
+    let id = planner
+        .add_demo_resource(1, "a", &demo_with_border_colors(100))
+        .unwrap();
+
+    let mut sequence = Sequence::new("intro")
+        .init()
+        .load(id)
+        .wait_loaded()
+        .play(id, 0, 10)
+        .play(id, 10, 65)
+        .repeat_until(Condition::LoadComplete, |body| body.play(id, 10, 65))
+        .play(id, 75, 25)
+        .end();
+
+    planner.finalize_resources(&mut sequence).unwrap();
+    let plan = planner.build().unwrap();
+
+    let key = EntryKey {
+        target: id,
+        offset: 10,
+        from: Predecessor::Frame {
+            resource: id,
+            frame: 75,
+        },
+    };
+    assert!(matches!(
+        sequence.steps[3],
+        SequenceStep::PlayFrames {
+            offset: 0,
+            count: 10,
+            entry: EntryMode::Sequential,
+            ..
+        }
+    ));
+    assert!(matches!(
+        sequence.steps[4],
+        SequenceStep::PlayFrames {
+            offset: 10,
+            count: 65,
+            entry: EntryMode::Sequential,
+            ..
+        }
+    ));
+    match &sequence.steps[5] {
+        SequenceStep::RepeatUntil { prelude, body, .. } => {
+            let expected = vec![SequenceStep::PlayFrames {
+                resource: id,
+                offset: 10,
+                count: 65,
+                entry: EntryMode::Entry(key),
+            }];
+            assert_eq!(prelude, &expected);
+            assert_eq!(body, &expected);
+        }
+        other => panic!("expected RepeatUntil, got {other:?}"),
+    }
+    assert!(matches!(
+        sequence.steps[6],
+        SequenceStep::PlayFrames {
+            offset: 75,
+            count: 25,
+            entry: EntryMode::Sequential,
+            ..
+        }
+    ));
+
+    assert_eq!(plan.entries.len(), 1);
+    assert_eq!(plan.entries[0].target_offset, 10);
+    // The first play starts at frame 0, the loop back edge at the entry record,
+    // and the final play at frame 75.
+    assert_eq!(plan.frame_offset(id, 10).unwrap(), 40);
+    assert_eq!(plan.frame_offset(id, 75).unwrap(), 300);
+}
+
+#[test]
+fn resolver_peels_counted_loops() {
+    let mut planner = MasterPlanner::with_defaults().unwrap();
+    let id = planner.add_demo_resource(1, "a", &demo_with_border_colors(4)).unwrap();
+
+    let mut sequence = Sequence::new("intro")
+        .init()
+        .load(id)
+        .wait_loaded()
+        .repeat_count(1, |body| body.play(id, 0, 1))
+        .repeat_count(0, |body| body.play(id, 0, 1))
+        .repeat_until(Condition::DiskTurned, |body| body.play(id, 0, 1))
+        .end();
+
+    planner.finalize_resources(&mut sequence).unwrap();
+
+    match &sequence.steps[3] {
+        SequenceStep::RepeatCount { count, prelude, body } => {
+            assert_eq!(*count, 1);
+            assert_eq!(prelude.len(), 1);
+            assert!(body.is_empty());
+        }
+        other => panic!("expected RepeatCount(1), got {other:?}"),
+    }
+    match &sequence.steps[4] {
+        SequenceStep::RepeatCount { count, prelude, body } => {
+            assert_eq!(*count, 0);
+            assert!(prelude.is_empty());
+            assert!(body.is_empty());
+        }
+        other => panic!("expected RepeatCount(0), got {other:?}"),
+    }
+    match &sequence.steps[5] {
+        SequenceStep::RepeatUntil { prelude, body, .. } => {
+            assert_eq!(prelude.len(), 1);
+            assert_eq!(body.len(), 1);
+        }
+        other => panic!("expected RepeatUntil, got {other:?}"),
+    }
+}
+
+#[test]
+fn already_resolved_site_is_an_ambiguity_error() {
+    let mut planner = MasterPlanner::with_defaults().unwrap();
+    let id = planner.add_demo_resource(1, "a", &demo_with_border_colors(2)).unwrap();
+
+    let mut sequence = Sequence::new("bad").init().load(id).wait_loaded().play(id, 0, 1).end();
+    // Simulate a shared emitted site that was resolved once already.
+    sequence.steps.insert(
+        4,
+        SequenceStep::PlayFrames {
+            resource: id,
+            offset: 0,
+            count: 1,
+            entry: EntryMode::Sequential,
+        },
+    );
+
+    assert!(matches!(
+        planner.finalize_resources(&mut sequence),
+        Err(PlanError::AmbiguousEntry(_))
+    ));
+}
+
+#[test]
+fn playback_uses_frame_offsets_not_frame_numbers() {
+    let mut planner = MasterPlanner::with_defaults().unwrap();
+    let id = planner.add_demo_resource(1, "a", &demo_with_border_colors(20)).unwrap();
+    let plan = planner.build().unwrap();
+    let layout = plan.resources[id as usize].layout().unwrap();
+
+    // Each border-only record is 4 bytes (u16 count, opcode, colour), so frame
+    // 10 starts at byte 40, not at the frame number.
+    assert_eq!(plan.frame_offset(id, 10).unwrap(), layout.frame_offsets[10]);
+    assert_eq!(plan.frame_offset(id, 10).unwrap(), 40);
+    assert_ne!(plan.frame_offset(id, 10).unwrap(), 10);
+    // The end sentinel is the native payload length.
+    assert_eq!(plan.frame_offset(id, 20).unwrap(), layout.frame_offsets[20]);
+}
+
+#[test]
+fn generated_entry_ends_with_a_goto_to_the_next_frame() {
+    let mut planner = MasterPlanner::with_defaults().unwrap();
+    let id = planner
+        .add_demo_resource(1, "act", &demo_with_screen_fills(&[0x20, 0x21, 0x22]))
+        .unwrap();
+    let mut sequence = Sequence::new("intro")
+        .init()
+        .load(id)
+        .wait_loaded()
+        .play(id, 0, 3)
+        .play(id, 0, 1)
+        .end();
+
+    planner.finalize_resources(&mut sequence).unwrap();
+    let plan = planner.build().unwrap();
+    assert_eq!(plan.entries.len(), 1);
+
+    for report in &plan.entries {
+        let key = EntryKey {
+            target: report.target,
+            offset: report.target_offset,
+            from: report.from,
+        };
+        let resource = &plan.resources[report.target as usize];
+        let record = resource.frame_source.as_ref().unwrap().entries.get(&key).unwrap();
+        let bytes = &record.bytes;
+        assert!(bytes.len() >= 4);
+        let goto = &bytes[bytes.len() - 4..];
+        assert_eq!(goto[0], GOTO, "entry must end with GOTO");
+        assert_eq!(goto[1], report.target);
+        let resume = u16::from_le_bytes([goto[2], goto[3]]);
+        let layout = resource.layout().unwrap();
+        assert_eq!(resume, layout.frame_offsets[report.target_offset as usize + 1]);
+    }
+}
+
+fn forced_entry(fills: &[u8], strategy: TransitionStrategy, allow_absolute: bool) -> (ResourcePlan, EntryKey) {
+    let mut planner = MasterPlanner::with_defaults().unwrap();
+    planner.config.transition_strategy = strategy;
+    planner.config.allow_absolute_entry = allow_absolute;
+    let id = planner
+        .add_demo_resource(1, "act", &demo_with_screen_fills(fills))
+        .unwrap();
+    let mut sequence = Sequence::new("intro")
+        .init()
+        .load(id)
+        .wait_loaded()
+        .play(id, 0, fills.len() as u16)
+        .play(id, 0, 1)
+        .end();
+    planner.finalize_resources(&mut sequence).unwrap();
+    let plan = planner.build().unwrap();
+    let key = EntryKey {
+        target: id,
+        offset: 0,
+        from: Predecessor::Frame {
+            resource: id,
+            frame: fills.len() as u16,
+        },
+    };
+    (plan, key)
+}
+
+#[test]
+fn transition_strategy_can_be_forced_and_auto_picks_the_smaller() {
+    let fills = [0x20, 0x21, 0x22];
+    let (input, key) = forced_entry(&fills, TransitionStrategy::InputAligned, false);
+    assert_eq!(input.entry_strategy(&key), Some(BridgeStrategy::InputAligned));
+
+    let (output, _) = forced_entry(&fills, TransitionStrategy::OutputAligned, false);
+    assert_eq!(output.entry_strategy(&key), Some(BridgeStrategy::OutputAligned));
+
+    let (auto, auto_key) = forced_entry(&fills, TransitionStrategy::Auto, false);
+    let input_bytes = input.entries[0].bytes;
+    let output_bytes = output.entries[0].bytes;
+    let expected = if input_bytes <= output_bytes {
+        BridgeStrategy::InputAligned
+    } else {
+        BridgeStrategy::OutputAligned
+    };
+    assert_eq!(auto.entry_strategy(&auto_key), Some(expected));
+    assert_eq!(auto.entries[0].bytes, input_bytes.min(output_bytes));
+}
+
+fn unsafe_edge_planner(allow_absolute: bool) -> (MasterPlanner, Sequence) {
+    let mut planner = MasterPlanner::with_defaults().unwrap();
+    planner.config.allow_absolute_entry = allow_absolute;
+    let a = planner
+        .add_demo_resource(1, "a", &demo_with_slot_zero_glyph(u64::MAX))
+        .unwrap();
+    let b = planner
+        .add_demo_resource(2, "b", &demo_with_slot_zero_glyph(0x0F0F_0F0F_0F0F_0F0F))
+        .unwrap();
+
+    let sequence = Sequence::new("intro")
+        .init()
+        .load(b)
+        .wait_loaded()
+        .play(b, 0, 1)
+        .load(a)
+        .wait_loaded()
+        .play(a, 0, 1)
+        .end();
+    (planner, sequence)
+}
+
+#[test]
+fn unsafe_bridge_fails_or_falls_back_to_an_absolute_entry() {
+    let (mut planner, mut sequence) = unsafe_edge_planner(false);
+    assert!(matches!(
+        planner.finalize_resources(&mut sequence),
+        Err(PlanError::UnsafeEntry(_))
+    ));
+
+    let (mut planner, mut sequence) = unsafe_edge_planner(true);
+    planner.finalize_resources(&mut sequence).unwrap();
+    let plan = planner.build().unwrap();
+    assert_eq!(plan.entries.len(), 1);
+    assert_eq!(plan.entries[0].strategy, BridgeStrategy::Absolute);
+    assert_eq!(plan.entries[0].from, Predecessor::Frame { resource: 1, frame: 1 });
+}
+
+#[test]
+fn opaque_resource_cannot_start_mid_stream() {
+    let mut planner = MasterPlanner::with_defaults().unwrap();
+    planner.add_frame_resource("raw", 1, 1, 2, vec![0xAA; 16]).unwrap();
+    let id = planner.id("raw").unwrap();
+
+    let mut sequence = Sequence::new("bad").init().load(id).wait_loaded().play(id, 1, 1).end();
+
+    assert!(matches!(
+        planner.finalize_resources(&mut sequence),
+        Err(PlanError::MissingFrameLayout(_))
+    ));
+}
+
+#[test]
+fn entry_report_markdown_lists_each_edge() {
+    let (plan, _) = forced_entry(&[0x20, 0x21, 0x22], TransitionStrategy::Auto, false);
+    let table = super::report::EntryReport::markdown_table(&plan.entries);
+    assert!(table.contains("| edge |"));
+    assert!(table.contains("act"));
+    assert!(table.contains("->"));
+}
+
+#[test]
+fn transition_larger_than_a_slot_is_an_out_of_memory_error() {
+    let mut config = MasterPlannerConfig::default();
+    config.slot_size = 7;
+    let mut planner = MasterPlanner::new(config).unwrap();
+    let id = planner.add_demo_resource(1, "a", &demo_with_border_colors(2)).unwrap();
+    let mut sequence = Sequence::new("intro")
+        .init()
+        .load(id)
+        .wait_loaded()
+        .play(id, 0, 2)
+        .play(id, 0, 1)
+        .end();
+
+    // The native 4-byte frame records fit, but the generated entry record is
+    // 8 bytes (count, border delta, GOTO) and cannot fit in a 7-byte slot.
+    assert!(matches!(
+        planner.finalize_resources(&mut sequence),
+        Err(PlanError::OutOfMemory(message)) if message.contains("transition")
+    ));
+}
+
+#[test]
+fn finalize_grows_slot_count_when_entries_do_not_fit() {
+    let mut config = MasterPlannerConfig::default();
+    config.slot_size = 16;
+    let mut planner = MasterPlanner::new(config).unwrap();
+    let id = planner.add_demo_resource(1, "a", &demo_with_border_colors(3)).unwrap();
+    assert_eq!(planner.resource(id).unwrap().slot_count, 1);
+
+    let mut sequence = Sequence::new("intro")
+        .init()
+        .load(id)
+        .wait_loaded()
+        .play(id, 0, 3)
+        .play(id, 0, 1)
+        .end();
+    planner.finalize_resources(&mut sequence).unwrap();
+
+    // 12 native bytes + an 8-byte entry = 20 bytes => 2 slots of 16.
+    assert_eq!(planner.resource(id).unwrap().slot_count, 2);
 }

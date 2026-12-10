@@ -1,9 +1,9 @@
 use c64_assembler::{builder::InstructionBuilder, Instructions};
 
 use super::{
-    model::{Condition, Sequence, SequenceStep},
+    model::{Condition, EntryMode, Sequence, SequenceStep},
     plan::ResourcePlan,
-    resources::ResourceId,
+    resources::{Predecessor, ResourceId},
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -89,8 +89,8 @@ impl<'a> SequenceEmitter<'a> {
             SequenceStep::Recycle(resource) | SequenceStep::PlayFrames { resource, .. } => {
                 self.check_resource(*resource)
             }
-            SequenceStep::RepeatCount { body, .. } | SequenceStep::RepeatUntil { body, .. } => {
-                for nested in body {
+            SequenceStep::RepeatCount { prelude, body, .. } | SequenceStep::RepeatUntil { prelude, body, .. } => {
+                for nested in prelude.iter().chain(body.iter()) {
                     self.validate_resources(nested)?;
                 }
                 Ok(())
@@ -105,6 +105,17 @@ impl<'a> SequenceEmitter<'a> {
         } else {
             Err(EmitError::Plan(format!("unknown resource id {resource}")))
         }
+    }
+
+    /// Resolve the byte offset a playback site starts at.
+    fn playback_offset(&self, resource: ResourceId, offset: u16, entry: EntryMode) -> Result<u16, EmitError> {
+        let result = match entry {
+            // Raw, unresolved sequences behave as before. This keeps tests that
+            // emit a hand-built sequential Sequence working.
+            EntryMode::Unresolved | EntryMode::Sequential => self.plan.frame_offset(resource, offset),
+            EntryMode::Entry(key) => self.plan.entry_offset(&key),
+        };
+        result.map_err(|error| EmitError::Plan(error.to_string()))
     }
 
     fn emit_steps(
@@ -130,7 +141,15 @@ impl<'a> SequenceEmitter<'a> {
                     self.emit_wait_loaded(builder, abort_label);
                     *active = None;
                 }
-                SequenceStep::StreamPart { next, previous, frames } => {
+                SequenceStep::StreamPart {
+                    next,
+                    previous,
+                    frames,
+                    entry,
+                    rewind_entry,
+                } => {
+                    let start = self.playback_offset(*previous, 0, *entry)?;
+                    let rewind_start = self.playback_offset(*previous, 0, *rewind_entry)?;
                     let label = self.unique_label("stream");
                     let done_label = format!("{label}_done");
                     let play_label = format!("{label}_play");
@@ -143,8 +162,8 @@ impl<'a> SequenceEmitter<'a> {
                     // every frame would rewind to frame 0 and freeze the image.
                     builder
                         .lda_imm(*previous)
-                        .ldx_imm(0)
-                        .ldy_imm(0)
+                        .ldx_imm(start as u8)
+                        .ldy_imm((start >> 8) as u8)
                         .jsr_addr("engine__resource__use");
                     builder.lda_imm(0).sta_addr("SEQUENCE_LOAD_DONE");
                     builder
@@ -169,8 +188,8 @@ impl<'a> SequenceEmitter<'a> {
                     builder.lda_addr("SEQUENCE_LOAD_DONE").bne_addr(&done_label);
                     builder
                         .lda_imm(*previous)
-                        .ldx_imm(0)
-                        .ldy_imm(0)
+                        .ldx_imm(rewind_start as u8)
+                        .ldy_imm((rewind_start >> 8) as u8)
                         .jsr_addr("engine__resource__use")
                         .lda_imm(*frames as u8)
                         .sta_addr("SEQUENCE_REMAINING_LO")
@@ -196,11 +215,13 @@ impl<'a> SequenceEmitter<'a> {
                     resource,
                     offset,
                     count,
+                    entry,
                 } => {
+                    let start = self.playback_offset(*resource, *offset, *entry)?;
                     builder
                         .lda_imm(*resource)
-                        .ldx_imm(*offset as u8)
-                        .ldy_imm((*offset >> 8) as u8)
+                        .ldx_imm(start as u8)
+                        .ldy_imm((start >> 8) as u8)
                         .jsr_addr("engine__resource__use")
                         .lda_imm(*count as u8)
                         .ldx_imm((*count >> 8) as u8)
@@ -209,48 +230,71 @@ impl<'a> SequenceEmitter<'a> {
                 SequenceStep::WaitRefreshes(refreshes) => {
                     builder.lda_imm(*refreshes).jsr_addr("engine__refresh__wait_n");
                 }
-                SequenceStep::RepeatCount { count, body } => {
-                    builder.ldx_imm(*count as u8);
-                    let label = self.unique_label("repeat");
-                    builder.label(&label);
-                    // Body primitives clobber X, so preserve the loop counter on
-                    // the stack around the emitted body.
-                    builder.txa().pha();
-                    self.emit_steps(body, builder, abort_label, active)?;
-                    builder.pla().tax().dex().bne_addr(&label);
-                }
-                SequenceStep::RepeatUntil { condition, body } => {
-                    let label = self.unique_label("until");
-                    let done_label = format!("{label}_done");
-                    builder.label(&label);
-                    if *condition == Condition::LoadComplete {
-                        // Always play one whole pass before checking. A load that
-                        // finishes before the loop starts, or during a pass, still
-                        // switches only at the pass boundary.
+                SequenceStep::RepeatCount { count, prelude, body } => {
+                    if *count == 0 {
+                        continue;
+                    }
+                    if prelude.is_empty() && !body.is_empty() {
+                        // Unresolved raw sequence: keep the original loop shape.
+                        builder.ldx_imm(*count as u8);
+                        let label = self.unique_label("repeat");
+                        builder.label(&label);
+                        // Body primitives clobber X, so preserve the loop counter
+                        // on the stack around the emitted body.
+                        builder.txa().pha();
                         self.emit_steps(body, builder, abort_label, active)?;
-                        builder
-                            .jsr_addr("engine__condition__load_complete")
-                            .beq_addr(&done_label);
-                        builder.jmp_addr(&label).label(&done_label);
-                        // The condition is terminal for DONE and ERROR. Keep the
-                        // existing C=0/C=1 error contract without asking the author
-                        // to write a second, redundant WaitLoaded.
-                        if active.take().is_some() {
-                            self.emit_wait_loaded(builder, abort_label);
+                        builder.pla().tax().dex().bne_addr(&label);
+                    } else {
+                        // First pass is peeled out, the remaining passes loop.
+                        self.emit_steps(prelude, builder, abort_label, active)?;
+                        if *count > 1 {
+                            builder.ldx_imm((*count - 1) as u8);
+                            let label = self.unique_label("repeat");
+                            builder.label(&label).txa().pha();
+                            self.emit_steps(body, builder, abort_label, active)?;
+                            builder.pla().tax().dex().bne_addr(&label);
+                        }
+                    }
+                }
+                SequenceStep::RepeatUntil {
+                    condition,
+                    prelude,
+                    body,
+                } => {
+                    if prelude.is_empty() && !body.is_empty() {
+                        // Unresolved raw sequence: keep the original loop shape.
+                        let label = self.unique_label("until");
+                        let done_label = format!("{label}_done");
+                        builder.label(&label);
+                        if *condition == Condition::LoadComplete {
+                            self.emit_steps(body, builder, abort_label, active)?;
+                            self.emit_condition_check(builder, *condition);
+                            builder.beq_addr(&done_label);
+                            builder.jmp_addr(&label).label(&done_label);
+                            if active.take().is_some() {
+                                self.emit_wait_loaded(builder, abort_label);
+                            }
+                        } else {
+                            self.emit_condition_check(builder, *condition);
+                            builder.beq_addr(&done_label);
+                            self.emit_steps(body, builder, abort_label, active)?;
+                            builder.jmp_addr(&label).label(&done_label);
                         }
                     } else {
-                        match condition {
-                            Condition::MusicBefore(position) => {
-                                builder.lda_imm(*position).jsr_addr("engine__condition__music_before");
-                            }
-                            Condition::DiskTurned => {
-                                builder.jsr_addr("engine__condition__disk_turned");
-                            }
-                            Condition::LoadComplete => unreachable!(),
-                        }
+                        let done_label = self.unique_label("until_done");
+                        // First pass is peeled out, then the post-check loop runs.
+                        self.emit_steps(prelude, builder, abort_label, active)?;
+                        self.emit_condition_check(builder, *condition);
                         builder.beq_addr(&done_label);
+                        let label = self.unique_label("until");
+                        builder.label(&label);
                         self.emit_steps(body, builder, abort_label, active)?;
+                        self.emit_condition_check(builder, *condition);
+                        builder.beq_addr(&done_label);
                         builder.jmp_addr(&label).label(&done_label);
+                        if *condition == Condition::LoadComplete && active.take().is_some() {
+                            self.emit_wait_loaded(builder, abort_label);
+                        }
                     }
                 }
                 SequenceStep::End => {
@@ -263,6 +307,20 @@ impl<'a> SequenceEmitter<'a> {
             }
         }
         Ok(())
+    }
+
+    fn emit_condition_check(&mut self, builder: &mut InstructionBuilder, condition: Condition) {
+        match condition {
+            Condition::LoadComplete => {
+                builder.jsr_addr("engine__condition__load_complete");
+            }
+            Condition::MusicBefore(position) => {
+                builder.lda_imm(position).jsr_addr("engine__condition__music_before");
+            }
+            Condition::DiskTurned => {
+                builder.jsr_addr("engine__condition__disk_turned");
+            }
+        }
     }
 
     fn emit_wait_loaded(&mut self, builder: &mut InstructionBuilder, abort_label: &str) {
@@ -305,7 +363,15 @@ impl<'a> SequenceEmitter<'a> {
                     self.emit_text_wait_loaded(lines, abort_label);
                     *active = None;
                 }
-                SequenceStep::StreamPart { next, previous, frames } => {
+                SequenceStep::StreamPart {
+                    next,
+                    previous,
+                    frames,
+                    entry,
+                    rewind_entry,
+                } => {
+                    let start = self.playback_offset(*previous, 0, *entry)?;
+                    let rewind_start = self.playback_offset(*previous, 0, *rewind_entry)?;
                     let label = self.unique_label("stream");
                     let done_label = format!("{label}_done");
                     let play_label = format!("{label}_play");
@@ -318,8 +384,8 @@ impl<'a> SequenceEmitter<'a> {
                     // each PlayFrames(1) advance it. Repeating resource__use on
                     // every frame would rewind to frame 0 and freeze the image.
                     lines.push(format!("    lda #{previous}"));
-                    lines.push("    ldx #$00".to_string());
-                    lines.push("    ldy #$00".to_string());
+                    lines.push(format!("    ldx #${:02X}", start as u8));
+                    lines.push(format!("    ldy #${:02X}", (start >> 8) as u8));
                     lines.push("    jsr engine__resource__use".to_string());
                     lines.push("    lda #$00".to_string());
                     lines.push("    sta SEQUENCE_LOAD_DONE".to_string());
@@ -344,8 +410,14 @@ impl<'a> SequenceEmitter<'a> {
                     lines.push("    lda SEQUENCE_LOAD_DONE".to_string());
                     lines.push(format!("    bne {done_label}"));
                     lines.push(format!("    lda #{previous}"));
-                    lines.push("    ldx #$00".to_string());
-                    lines.push("    ldy #$00".to_string());
+                    lines.push(format!("    ldx #${:02X}", rewind_start as u8));
+                    lines.push(format!("    ldy #${:02X}", (rewind_start >> 8) as u8));
+                    if matches!(rewind_entry, EntryMode::Entry(_)) {
+                        lines.push(format!(
+                            "    ; rewind entry for {previous}@0 from frame {frames} starts at ${:04X}",
+                            rewind_start
+                        ));
+                    }
                     lines.push("    jsr engine__resource__use".to_string());
                     lines.push(format!("    lda #<{frames}"));
                     lines.push("    sta SEQUENCE_REMAINING_LO".to_string());
@@ -372,10 +444,22 @@ impl<'a> SequenceEmitter<'a> {
                     resource,
                     offset,
                     count,
+                    entry,
                 } => {
+                    let start = self.playback_offset(*resource, *offset, *entry)?;
+                    if let EntryMode::Entry(key) = entry {
+                        let from = match key.from {
+                            Predecessor::Boot => "boot".to_string(),
+                            Predecessor::Frame { resource, frame } => format!("{resource}@{frame}"),
+                        };
+                        lines.push(format!(
+                            "    ; transition entry for {resource}@{offset} from {} starts at ${:04X}",
+                            from, start
+                        ));
+                    }
                     lines.push(format!("    lda #{resource}"));
-                    lines.push(format!("    ldx #${:02X}", *offset as u8));
-                    lines.push(format!("    ldy #${:02X}", (*offset >> 8) as u8));
+                    lines.push(format!("    ldx #${:02X}", start as u8));
+                    lines.push(format!("    ldy #${:02X}", (start >> 8) as u8));
                     lines.push("    jsr engine__resource__use".to_string());
                     lines.push(format!("    lda #<{count}"));
                     lines.push(format!("    ldx #>{count}"));
@@ -385,48 +469,80 @@ impl<'a> SequenceEmitter<'a> {
                     lines.push(format!("    lda #{refreshes}"));
                     lines.push("    jsr engine__refresh__wait_n".to_string());
                 }
-                SequenceStep::RepeatCount { count, body } => {
-                    lines.push(format!("    ldx #{count}"));
-                    let label = self.unique_label("repeat");
-                    lines.push(format!("{label}:"));
-                    lines.push("    txa".to_string());
-                    lines.push("    pha".to_string());
-                    self.emit_text_steps(body, lines, abort_label, active)?;
-                    lines.push("    pla".to_string());
-                    lines.push("    tax".to_string());
-                    lines.push("    dex".to_string());
-                    lines.push(format!("    bne {label}"));
-                }
-                SequenceStep::RepeatUntil { condition, body } => {
-                    let label = self.unique_label("until");
-                    let done_label = format!("{label}_done");
-                    lines.push(format!("{label}:"));
-                    if *condition == Condition::LoadComplete {
-                        lines.push("    ; one complete pass before the completion check".to_string());
+                SequenceStep::RepeatCount { count, prelude, body } => {
+                    if *count == 0 {
+                        continue;
+                    }
+                    if prelude.is_empty() && !body.is_empty() {
+                        lines.push(format!("    ldx #{count}"));
+                        let label = self.unique_label("repeat");
+                        lines.push(format!("{label}:"));
+                        lines.push("    txa".to_string());
+                        lines.push("    pha".to_string());
                         self.emit_text_steps(body, lines, abort_label, active)?;
-                        lines.push("    jsr engine__condition__load_complete".to_string());
+                        lines.push("    pla".to_string());
+                        lines.push("    tax".to_string());
+                        lines.push("    dex".to_string());
+                        lines.push(format!("    bne {label}"));
+                    } else {
+                        self.emit_text_steps(prelude, lines, abort_label, active)?;
+                        if *count > 1 {
+                            lines.push(format!("    ldx #{}", *count - 1));
+                            let label = self.unique_label("repeat");
+                            lines.push(format!("{label}:"));
+                            lines.push("    txa".to_string());
+                            lines.push("    pha".to_string());
+                            self.emit_text_steps(body, lines, abort_label, active)?;
+                            lines.push("    pla".to_string());
+                            lines.push("    tax".to_string());
+                            lines.push("    dex".to_string());
+                            lines.push(format!("    bne {label}"));
+                        }
+                    }
+                }
+                SequenceStep::RepeatUntil {
+                    condition,
+                    prelude,
+                    body,
+                } => {
+                    if prelude.is_empty() && !body.is_empty() {
+                        let label = self.unique_label("until");
+                        let done_label = format!("{label}_done");
+                        lines.push(format!("{label}:"));
+                        if *condition == Condition::LoadComplete {
+                            lines.push("    ; one complete pass before the completion check".to_string());
+                            self.emit_text_steps(body, lines, abort_label, active)?;
+                            self.emit_text_condition_check(lines, *condition);
+                            lines.push(format!("    beq {done_label}"));
+                            lines.push(format!("    jmp {label}"));
+                            lines.push(format!("{done_label}:"));
+                            if active.take().is_some() {
+                                lines.push("    ; terminal load result: C=0 done, C=1 error".to_string());
+                                self.emit_text_wait_loaded(lines, abort_label);
+                            }
+                        } else {
+                            self.emit_text_condition_check(lines, *condition);
+                            lines.push(format!("    beq {done_label}"));
+                            self.emit_text_steps(body, lines, abort_label, active)?;
+                            lines.push(format!("    jmp {label}"));
+                            lines.push(format!("{done_label}:"));
+                        }
+                    } else {
+                        let done_label = self.unique_label("until_done");
+                        self.emit_text_steps(prelude, lines, abort_label, active)?;
+                        self.emit_text_condition_check(lines, *condition);
+                        lines.push(format!("    beq {done_label}"));
+                        let label = self.unique_label("until");
+                        lines.push(format!("{label}:"));
+                        self.emit_text_steps(body, lines, abort_label, active)?;
+                        self.emit_text_condition_check(lines, *condition);
                         lines.push(format!("    beq {done_label}"));
                         lines.push(format!("    jmp {label}"));
                         lines.push(format!("{done_label}:"));
-                        if active.take().is_some() {
+                        if *condition == Condition::LoadComplete && active.take().is_some() {
                             lines.push("    ; terminal load result: C=0 done, C=1 error".to_string());
                             self.emit_text_wait_loaded(lines, abort_label);
                         }
-                    } else {
-                        match condition {
-                            Condition::MusicBefore(position) => {
-                                lines.push(format!("    lda #{position}"));
-                                lines.push("    jsr engine__condition__music_before".to_string());
-                            }
-                            Condition::DiskTurned => {
-                                lines.push("    jsr engine__condition__disk_turned".to_string());
-                            }
-                            Condition::LoadComplete => unreachable!(),
-                        }
-                        lines.push(format!("    beq {done_label}"));
-                        self.emit_text_steps(body, lines, abort_label, active)?;
-                        lines.push(format!("    jmp {label}"));
-                        lines.push(format!("{done_label}:"));
                     }
                 }
                 SequenceStep::End => {
@@ -438,6 +554,17 @@ impl<'a> SequenceEmitter<'a> {
             }
         }
         Ok(())
+    }
+
+    fn emit_text_condition_check(&mut self, lines: &mut Vec<String>, condition: Condition) {
+        match condition {
+            Condition::LoadComplete => lines.push("    jsr engine__condition__load_complete".to_string()),
+            Condition::MusicBefore(position) => {
+                lines.push(format!("    lda #{position}"));
+                lines.push("    jsr engine__condition__music_before".to_string());
+            }
+            Condition::DiskTurned => lines.push("    jsr engine__condition__disk_turned".to_string()),
+        }
     }
 
     fn emit_text_wait_loaded(&mut self, lines: &mut Vec<String>, abort_label: &str) {
@@ -494,7 +621,9 @@ fn validate_steps(steps: &[SequenceStep], active: &mut Option<ResourceId>, in_lo
                     return Err(EmitError::Validation("WaitLoaded without a pending Load".to_string()));
                 }
             }
-            SequenceStep::StreamPart { next, previous, frames } => {
+            SequenceStep::StreamPart {
+                next, previous, frames, ..
+            } => {
                 if in_loop {
                     return Err(EmitError::Validation(
                         "StreamPart must not appear in a loop body".to_string(),
@@ -546,31 +675,37 @@ fn validate_steps(steps: &[SequenceStep], active: &mut Option<ResourceId>, in_lo
                     ));
                 }
             }
-            SequenceStep::RepeatCount { count, body } => {
+            SequenceStep::RepeatCount { count, prelude, body } => {
                 if in_loop {
                     return Err(EmitError::Validation("repeats must not be nested".to_string()));
                 }
-                if *count == 0 {
-                    return Err(EmitError::Validation("RepeatCount count must be non-zero".to_string()));
+                if *count > u8::MAX as u16 + 1 {
+                    return Err(EmitError::Validation(
+                        "RepeatCount must leave at most 255 peeled passes".to_string(),
+                    ));
                 }
-                if *count > u8::MAX as u16 {
-                    return Err(EmitError::Validation("RepeatCount count must fit in X".to_string()));
-                }
+                validate_loop_body(prelude, active)?;
                 validate_loop_body(body, active)?;
             }
-            SequenceStep::RepeatUntil { condition, body } => {
+            SequenceStep::RepeatUntil {
+                condition,
+                prelude,
+                body,
+            } => {
                 if in_loop {
                     return Err(EmitError::Validation("repeats must not be nested".to_string()));
                 }
                 if *condition == Condition::LoadComplete
-                    && !body
+                    && !prelude
                         .iter()
+                        .chain(body.iter())
                         .any(|step| matches!(step, SequenceStep::PlayFrames { .. } | SequenceStep::WaitRefreshes(_)))
                 {
                     return Err(EmitError::Validation(
                         "LoadComplete loop body must play frames or wait refreshes".to_string(),
                     ));
                 }
+                validate_loop_body(prelude, active)?;
                 validate_loop_body(body, active)?;
                 if *condition == Condition::LoadComplete {
                     // A LoadComplete loop owns the pending load: it checks until

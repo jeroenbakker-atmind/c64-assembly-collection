@@ -179,6 +179,43 @@ fn resource_use_points_current_ptr_at_destination_and_offset() -> AssemblerResul
 }
 
 #[test]
+fn goto_replaces_current_ptr_with_target_resource_offset() -> AssemblerResult<()> {
+    const STREAM: u16 = 0x0200;
+    let stub = InstructionBuilder::default()
+        .lda_imm(STREAM as u8)
+        .sta_addr("CURRENT_PTR")
+        .lda_imm((STREAM >> 8) as u8)
+        .sta_addr("CURRENT_PTR_HI")
+        .jsr_addr("goto__process")
+        .raw(&[0xFF])
+        .build();
+    let application = ApplicationBuilder::default()
+        .define_address("CURRENT_PTR", 0xFE)
+        .define_address("CURRENT_PTR_HI", 0xFF)
+        .add_resource_addresses()
+        .module(ModuleBuilder::default().instructions(stub).build())
+        .module(resource_table_module())
+        .module(c64_encoder::command::modules::Resource::module())
+        .module(c64_encoder::command::modules::Goto::module())
+        .build()?;
+    application.validate()?;
+
+    let program = ProgramGenerator::default().generate(application)?;
+    let mut cpu = CPU::new(Memory::new(), Nmos6502);
+    cpu.memory.set_bytes(PROGRAM_ADDRESS, &program[2..]);
+    // `goto__process` expects CURRENT_PTR to point at the opcode; payload
+    // offsets 1..3 are the target resource and byte offset.
+    cpu.memory.set_bytes(STREAM, &[45, 1, 0x34, 0x02]);
+    cpu.registers.program_counter = PROGRAM_ADDRESS;
+    cpu.run();
+
+    let expected = RESOURCE_DEST_1.wrapping_add(0x0234);
+    assert_eq!(cpu.memory.get_byte(0xFE), expected as u8);
+    assert_eq!(cpu.memory.get_byte(0xFF), (expected >> 8) as u8);
+    Ok(())
+}
+
+#[test]
 fn resource_lookups_expose_physical_location() -> AssemblerResult<()> {
     let stub = InstructionBuilder::default()
         .lda_imm(1)

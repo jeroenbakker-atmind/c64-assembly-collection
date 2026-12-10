@@ -12,17 +12,16 @@ use c64_colors::colors::Color;
 use c64_encoder::{
     builder::{demo::DemoBuilder, frame::FrameBuilder},
     command::{
-        clear_screen_chars::ClearScreenChars,
-        partial_update_text_mode::PartialUpdateTextModeScreen,
         set_palette4::SetPalette4,
         update_chars::{UpdateChar, UpdateCharsU16Encoded},
-        update_chars_ranged::{UpdateCharRanged, UpdateCharsRangedU16Encoded},
-        update_screen_blocks::{BlockKind, UpdateScreenBlocks, SCREEN_CHARS, SCREEN_HEIGHT, SCREEN_WIDTH},
-        update_screen_chars_rle::UpdateScreenCharsRLE,
         update_text_mode_screen::UpdateTextModeScreen,
         Command,
     },
-    encoder::{utils::print_vechex, Encoder},
+    encoder::{
+        transition::{choose_best_charset_update, choose_best_text_mode_update},
+        utils::print_vechex,
+        Encoder,
+    },
     evaluator::{evaluate, state::TextScreen},
 };
 use c64_encoder_reporting::reports::command_report::{build_command_summary, print_command_summary, CommandSummary};
@@ -101,183 +100,6 @@ fn encode_act(act: u32, number_of_frames: usize) -> CommandSummary {
     println!("size in bytes: {:?}", encoded.bytes.len());
 
     build_command_summary(act, encoded.strategy, &encoded.demo, encoded.bytes.len())
-}
-
-/// Existing screen-update candidates only. Used as the baseline and for the clear+update recursion.
-fn choose_best_text_mode_update_baseline(
-    from_screen: &[u8; SCREEN_CHARS],
-    to_screen: &[u8; SCREEN_CHARS],
-    allow_partial_updates: bool,
-    allow_clear_and_update: bool,
-) -> (Vec<Command>, usize, &'static str) {
-    let mut best_commands;
-    let mut best_byte_size;
-    let mut best_kind;
-
-    // Algorithm: Full update of the text mode screen.
-    best_commands = vec![Command::UpdateTextModeScreen(UpdateTextModeScreen {
-        chars: to_screen.clone(),
-    })];
-    best_byte_size = byte_size(&best_commands);
-    best_kind = "full";
-
-    if allow_clear_and_update {
-        let mut screen_char_count = HashMap::<u8, usize>::new();
-        for screen_char in to_screen {
-            *(screen_char_count.entry(*screen_char).or_default()) += 1;
-        }
-        let max_occurence = screen_char_count.iter().max_by_key(|(_k, v)| **v).unwrap();
-        let clear_screen = [*max_occurence.0; SCREEN_CHARS];
-        let (mut clear_and_update, _, _) = choose_best_text_mode_update_baseline(&clear_screen, to_screen, true, false);
-
-        clear_and_update.insert(
-            0,
-            Command::ClearScreenChars(ClearScreenChars {
-                screen_char: *max_occurence.0,
-            }),
-        );
-        let clear_byte_size = byte_size(&clear_and_update);
-
-        if clear_byte_size < best_byte_size {
-            best_commands = clear_and_update;
-            best_byte_size = clear_byte_size;
-            best_kind = "clear+update";
-        }
-    }
-
-    if allow_partial_updates {
-        // Algorithm: In case both screens are identical there is nothing to do.
-        if to_screen == from_screen {
-            best_commands = vec![];
-            best_byte_size = byte_size(&best_commands);
-            best_kind = "none";
-        }
-
-        // Algorithm: Partial update, one char at a time.
-        {
-            let partial_update = vec![Command::PartialUpdateTextModeScreen(
-                PartialUpdateTextModeScreen::transition(from_screen, to_screen),
-            )];
-            let partial_update_byte_size = byte_size(&partial_update);
-            if partial_update_byte_size < best_byte_size {
-                best_commands = partial_update;
-                best_byte_size = partial_update_byte_size;
-                best_kind = "partial";
-            }
-        }
-        // Algorithm: Use rle for subsequential updates including small gabs of 2 pixels, and one char at a time for the rest.
-        {
-            let update_screen_chars_rle = vec![Command::UpdateScreenCharsRLE(UpdateScreenCharsRLE::transition(
-                from_screen,
-                to_screen,
-            ))];
-            let update_screen_chars_rle_byte_size = byte_size(&update_screen_chars_rle);
-            if update_screen_chars_rle_byte_size < best_byte_size {
-                best_commands = update_screen_chars_rle;
-                best_byte_size = update_screen_chars_rle_byte_size;
-                best_kind = "rle";
-            }
-        }
-
-        // Algorithm: Check partial transition using run length encoding. Multiple bytes can be skipped, and multiple bytes can be written.
-        // Algorithm: Check full update using run length encoding. with a clear.
-    }
-    (best_commands, best_byte_size, best_kind)
-}
-
-/// Baseline candidates plus the 10 delta-block candidates.
-fn choose_best_text_mode_update(
-    from_screen: &[u8; SCREEN_CHARS],
-    to_screen: &[u8; SCREEN_CHARS],
-    allow_partial_updates: bool,
-    allow_clear_and_update: bool,
-) -> (Vec<Command>, usize) {
-    let (mut best_commands, mut best_byte_size, _baseline_kind) =
-        choose_best_text_mode_update_baseline(from_screen, to_screen, allow_partial_updates, allow_clear_and_update);
-
-    for kind in BlockKind::ALL.iter() {
-        let block = UpdateScreenBlocks::transition(from_screen, to_screen, *kind);
-        if block.bands.is_empty() {
-            continue;
-        }
-
-        let mut commands = vec![Command::UpdateScreenBlocks(block)];
-        if kind.misses_changes(from_screen, to_screen) {
-            // Heights that do not divide 25 leave row 24 uncovered. Keep those changes
-            // on an existing command and include its bytes in the size comparison.
-            let row24_from = *from_screen;
-            let mut row24_to = *to_screen;
-            let first_row24 = (SCREEN_HEIGHT - 1) * SCREEN_WIDTH;
-            row24_to[..first_row24].copy_from_slice(&row24_from[..first_row24]);
-            commands.push(Command::PartialUpdateTextModeScreen(
-                PartialUpdateTextModeScreen::transition(&row24_from, &row24_to),
-            ));
-        }
-
-        let size = byte_size(&commands);
-        if size < best_byte_size {
-            best_commands = commands;
-            best_byte_size = size;
-        }
-    }
-
-    (best_commands, best_byte_size)
-}
-
-fn choose_best_charset_update(
-    from_charset: &[u64],
-    to_charset: &[u64],
-    allow_partial_updates: bool,
-    _allow_clear_and_update: bool,
-) -> (Vec<Command>, usize) {
-    let mut best_commands = vec![];
-    let mut best_byte_size = usize::MAX;
-
-    // Early exit when no update is needed.
-    if allow_partial_updates && from_charset == to_charset {
-        return (vec![], 0);
-    }
-
-    // Full range update
-    {
-        let update_chars_ranged = vec![Command::UpdateCharsRangedU16Encoded(UpdateCharsRangedU16Encoded {
-            offset: 0,
-            chars: to_charset
-                .iter()
-                .map(|char| UpdateCharRanged { data: *char })
-                .collect::<Vec<UpdateCharRanged>>(),
-        })];
-        let update_chars_ranged_byte_size = byte_size(&update_chars_ranged);
-
-        if update_chars_ranged_byte_size < best_byte_size {
-            best_commands = update_chars_ranged;
-            best_byte_size = update_chars_ranged_byte_size;
-        }
-    }
-
-    if allow_partial_updates {
-        let update_chars = vec![Command::UpdateCharsU16Encoded(UpdateCharsU16Encoded {
-            chars: to_charset
-                .iter()
-                .enumerate()
-                .filter(|(index, to_screen_char)| from_charset[*index] != **to_screen_char)
-                .map(|(screen_char, char)| UpdateChar {
-                    char: screen_char as u8,
-                    data: *char,
-                })
-                .collect::<Vec<UpdateChar>>(),
-        })];
-        let update_chars_byte_size = byte_size(&update_chars);
-        if update_chars_byte_size < best_byte_size {
-            best_commands = update_chars;
-            best_byte_size = update_chars_byte_size;
-        }
-    }
-
-    (best_commands, best_byte_size)
-}
-fn byte_size(commands: &[Command]) -> usize {
-    commands.iter().map(|c| c.byte_size()).sum::<usize>()
 }
 
 enum Strategy {

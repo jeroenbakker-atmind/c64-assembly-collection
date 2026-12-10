@@ -1,5 +1,6 @@
 #[cfg(test)]
 mod encoder_test;
+pub mod transition;
 pub mod utils;
 pub mod writer;
 

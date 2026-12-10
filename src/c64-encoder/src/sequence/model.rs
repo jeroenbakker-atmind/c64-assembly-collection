@@ -1,4 +1,17 @@
-use super::resources::ResourceId;
+use super::resources::{EntryKey, ResourceId};
+
+/// How a playback site starts inside its resource.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum EntryMode {
+    /// Not analysed yet. The emitter treats this as sequential for backward
+    /// compatibility with raw sequences used in tests.
+    #[default]
+    Unresolved,
+    /// The screen already shows the target's input state.
+    Sequential,
+    /// The screen shows `key.from`; jump through the entry record.
+    Entry(EntryKey),
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Condition {
@@ -19,6 +32,10 @@ pub enum SequenceStep {
         next: ResourceId,
         previous: ResourceId,
         frames: u16,
+        /// Entry used before the first pass.
+        entry: EntryMode,
+        /// Entry used when a completed pass rewinds to frame 1 of `previous`.
+        rewind_entry: EntryMode,
     },
     /// Build-time slot release marker; emits no runtime instructions.
     Recycle(ResourceId),
@@ -26,14 +43,21 @@ pub enum SequenceStep {
         resource: ResourceId,
         offset: u16,
         count: u16,
+        entry: EntryMode,
     },
     WaitRefreshes(u8),
     RepeatCount {
         count: u16,
+        /// First pass, analysed from the state before the loop.
+        prelude: Vec<SequenceStep>,
+        /// Remaining `count - 1` passes, analysed from the state after one pass.
         body: Vec<SequenceStep>,
     },
     RepeatUntil {
         condition: Condition,
+        /// First pass, always executed before the first check.
+        prelude: Vec<SequenceStep>,
+        /// Later passes, analysed from the state after one pass.
         body: Vec<SequenceStep>,
     },
     End,
@@ -74,7 +98,13 @@ impl Sequence {
 
     /// Load the next part while the previous part is replayed during the transfer.
     pub fn stream_part(mut self, next: ResourceId, previous: ResourceId, frames: u16) -> Self {
-        self.steps.push(SequenceStep::StreamPart { next, previous, frames });
+        self.steps.push(SequenceStep::StreamPart {
+            next,
+            previous,
+            frames,
+            entry: EntryMode::Unresolved,
+            rewind_entry: EntryMode::Unresolved,
+        });
         self
     }
 
@@ -89,6 +119,7 @@ impl Sequence {
             resource,
             offset,
             count,
+            entry: EntryMode::Unresolved,
         });
         self
     }
@@ -105,6 +136,7 @@ impl Sequence {
         let body = body(Sequence::new("_repeat_body"));
         self.steps.push(SequenceStep::RepeatCount {
             count,
+            prelude: Vec::new(),
             body: body.steps,
         });
         self
@@ -117,6 +149,7 @@ impl Sequence {
         let body = body(Sequence::new("_until_body"));
         self.steps.push(SequenceStep::RepeatUntil {
             condition,
+            prelude: Vec::new(),
             body: body.steps,
         });
         self

@@ -2,10 +2,12 @@ use c64_colors::colors::Color;
 
 use crate::{
     command::{
-        clear_screen_chars::ClearScreenChars, set_border_color::SetBorderColor, set_palette4::SetPalette4,
-        update_chars::UpdateCharsU16Encoded, update_text_mode_screen::UpdateTextModeScreen, Command,
+        clear_screen_chars::ClearScreenChars, goto::GotoFrame, set_border_color::SetBorderColor,
+        set_palette4::SetPalette4, update_chars::UpdateCharsU16Encoded, update_text_mode_screen::UpdateTextModeScreen,
+        Command,
     },
     encoder::{writer::Writer, Encoder},
+    sequence::ResourceId,
 };
 
 pub type Commands = Vec<Command>;
@@ -54,6 +56,15 @@ impl FrameBuilder {
     /// Add the given command at the end of the command list.
     pub fn push(&mut self, command: Command) -> &mut Self {
         self.commands.push(command);
+        self
+    }
+
+    /// Jump to a byte offset in another resource.
+    ///
+    /// `GOTO` is only meaningful as the last command of a frame record; the
+    /// runtime transfers control as soon as the record's command budget allows.
+    pub fn goto(&mut self, resource: ResourceId, offset: u16) -> &mut Self {
+        self.commands.push(Command::Goto(GotoFrame { resource, offset }));
         self
     }
 

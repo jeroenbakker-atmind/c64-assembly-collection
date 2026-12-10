@@ -9,6 +9,10 @@ fn build_dev_disk() -> Result<(), IntroError> {
 
     Intro::new("intro_main")
         .drive_ready_refreshes(20)
+        // The demo replays a whole act, so the loop back edge enters frame 1
+        // from the act's final frame. Neither bridge order is safe there; the
+        // absolute entry is the intended fallback.
+        .allow_absolute_entry(true)
         .resource("act1", &act1.demo)
         .resource("act2", &act2.demo)
         .script(|resources, script| {

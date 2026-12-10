@@ -264,6 +264,7 @@ impl IntroScript {
         self.propagate_body_error(&body_script);
         self.sequence.steps.push(SequenceStep::RepeatCount {
             count,
+            prelude: Vec::new(),
             body: body_script.sequence.steps,
         });
         self
@@ -284,6 +285,7 @@ impl IntroScript {
         self.propagate_body_error(&body_script);
         self.sequence.steps.push(SequenceStep::RepeatUntil {
             condition,
+            prelude: Vec::new(),
             body: body_script.sequence.steps,
         });
         self
@@ -346,6 +348,18 @@ impl IntroBuilder {
         self
     }
 
+    /// Allow the state-independent absolute transition when no bridge is safe.
+    ///
+    /// This is off by default so authors notice the larger, visually heavier
+    /// fallback. It is required when an animation replays from its final frame
+    /// back to frame 1, because neither bridge order can preserve the screen.
+    pub fn allow_absolute_entry(mut self, allow: bool) -> Self {
+        self.planner_config
+            .get_or_insert_with(MasterPlannerConfig::default)
+            .allow_absolute_entry = allow;
+        self
+    }
+
     pub fn extra_prg(mut self, name: impl Into<String>, bytes: Vec<u8>) -> Self {
         self.extra_prgs.push((name.into(), bytes));
         self
@@ -398,8 +412,7 @@ impl IntroBuilder {
             blob_ids.push((name, id));
         }
 
-        let mut plan = planner.build()?;
-        let resources = build_resources(&plan, frame_ids, explicit_frame_ids, blob_ids)?;
+        let resources = build_resources(&planner, frame_ids, explicit_frame_ids, blob_ids)?;
 
         let mut base_sequence = Sequence::new(&entry_label).init();
         if drive_ready_refreshes > 0 {
@@ -415,7 +428,9 @@ impl IntroBuilder {
             return Err(IntroError::InvalidScript(message));
         }
 
-        let sequence = script_builder.sequence.end();
+        let mut sequence = script_builder.sequence.end();
+        planner.finalize_resources(&mut sequence)?;
+        let mut plan = planner.build()?;
         plan.allocate_slots(&sequence)?;
         plan.annotate_timing(&sequence);
 
@@ -498,7 +513,7 @@ impl IntroBuild {
 }
 
 fn build_resources(
-    plan: &ResourcePlan,
+    planner: &MasterPlanner,
     frame_ids: Vec<(String, ResourceId)>,
     explicit_frame_ids: Vec<(String, ResourceId)>,
     blob_ids: Vec<(String, ResourceId)>,
@@ -508,7 +523,7 @@ fn build_resources(
     for (name, id) in frame_ids.into_iter().chain(explicit_frame_ids) {
         resources
             .frame_resources
-            .insert(name, frame_resource_from_plan(plan, id)?);
+            .insert(name, frame_resource_from_planner(planner, id)?);
     }
 
     for (name, id) in blob_ids {
@@ -518,16 +533,10 @@ fn build_resources(
     Ok(resources)
 }
 
-fn frame_resource_from_plan(plan: &ResourcePlan, id: ResourceId) -> Result<FrameResource, IntroError> {
-    let resource = plan
-        .resources
-        .iter()
-        .find(|resource| resource.id == id)
-        .ok_or_else(|| IntroError::InvalidScript(format!("resource {id} is missing from the plan")))?;
-    let frame = resource
-        .frame
-        .as_ref()
-        .ok_or_else(|| IntroError::InvalidScript(format!("resource {} is not a frame resource", resource.name)))?;
+fn frame_resource_from_planner(planner: &MasterPlanner, id: ResourceId) -> Result<FrameResource, IntroError> {
+    let frame = planner
+        .frame_range_by_id(id)
+        .ok_or_else(|| IntroError::InvalidScript(format!("resource {id} has no frame range")))?;
     Ok(FrameResource {
         id,
         frames: frame.frame_count(),
@@ -601,7 +610,14 @@ fn build_application(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{builder::frame::FrameBuilder, command::update_text_mode_screen::UpdateTextModeScreen};
+    use crate::{
+        builder::frame::FrameBuilder,
+        command::{
+            update_chars::{UpdateChar, UpdateCharsU16Encoded},
+            update_text_mode_screen::UpdateTextModeScreen,
+        },
+        sequence::{BridgeStrategy, EntryKey, EntryMode, PlanError, Predecessor},
+    };
     use c64_assembler::generator::{DasmGenerator, Generator};
     use cbm::disk::{file::FileOps, Disk, D64};
     use std::{
@@ -619,6 +635,56 @@ mod tests {
             demo.frame(frame.build());
         }
         demo
+    }
+
+    /// Every frame changes the glyph that the visible screen uses, so replaying
+    /// the resource from its last frame to frame 1 has no safe bridge in either
+    /// order. The glyph values must actually encode differently; the encoding is
+    /// lossy, so a set of solid or alternating patterns is used.
+    fn demo_with_changing_charset(count: usize) -> DemoBuilder {
+        const GLYPHS: [u64; 4] = [
+            0xFFFF_FFFF_FFFF_FFFF,
+            0x0000_0000_0000_0000,
+            0x0F0F_0F0F_0F0F_0F0F,
+            0x3333_3333_3333_3333,
+        ];
+        let mut demo = DemoBuilder::default();
+        for index in 0..count {
+            let mut frame = FrameBuilder::default();
+            frame.update_charmap_u16(UpdateCharsU16Encoded {
+                chars: vec![
+                    UpdateChar {
+                        char: 0,
+                        data: GLYPHS[index % GLYPHS.len()],
+                    },
+                    UpdateChar {
+                        char: 0x20,
+                        data: GLYPHS[index % GLYPHS.len()],
+                    },
+                ],
+            });
+            frame.update_text_mode_screen(UpdateTextModeScreen::filled(0x20));
+            demo.frame(frame.build());
+        }
+        demo
+    }
+
+    fn replay_loop(builder: IntroBuilder, act1: &DemoBuilder, act2: &DemoBuilder) -> Result<IntroBuild, IntroError> {
+        builder
+            .resource("act1", act1)
+            .resource("act2", act2)
+            .script(|resources, script| {
+                let act1 = resources.resource("act1")?;
+                let act2 = resources.resource("act2")?;
+                script.load(act1);
+                script.wait_loaded();
+                script.load(act2);
+                script.repeat_until(Condition::LoadComplete, |body| {
+                    body.play(act1);
+                });
+                script.play(act2);
+                Ok(())
+            })
     }
 
     fn facade_build(act1: &DemoBuilder, act2: &DemoBuilder) -> IntroBuild {
@@ -694,11 +760,33 @@ mod tests {
             resource: act1,
             offset: 0,
             count: 2,
+            entry: EntryMode::Sequential,
+        };
+        let act1_replay = SequenceStep::PlayFrames {
+            resource: act1,
+            offset: 0,
+            count: 2,
+            entry: EntryMode::Entry(EntryKey {
+                target: act1,
+                offset: 0,
+                from: Predecessor::Frame {
+                    resource: act1,
+                    frame: 2,
+                },
+            }),
         };
         let act2_play = SequenceStep::PlayFrames {
             resource: act2,
             offset: 0,
             count: 1,
+            entry: EntryMode::Entry(EntryKey {
+                target: act2,
+                offset: 0,
+                from: Predecessor::Frame {
+                    resource: act1,
+                    frame: 2,
+                },
+            }),
         };
 
         assert_eq!(build.sequence.steps[2], SequenceStep::Load(act1));
@@ -708,7 +796,8 @@ mod tests {
             build.sequence.steps[5],
             SequenceStep::RepeatUntil {
                 condition: Condition::LoadComplete,
-                body: vec![act1_play],
+                prelude: vec![act1_play],
+                body: vec![act1_replay],
             }
         );
         assert_eq!(build.sequence.steps[6], act2_play);
@@ -940,5 +1029,36 @@ mod tests {
         ] {
             assert!(!source.contains(forbidden), "builder main still uses {forbidden}");
         }
+    }
+
+    #[test]
+    fn replaying_a_charset_animation_needs_the_absolute_opt_in() {
+        let act1 = demo_with_changing_charset(3);
+        let act2 = demo_with_frames(1);
+        let builder = Intro::new("intro_main").drive_ready_refreshes(DEFAULT_DRIVE_READY_REFRESHES);
+        assert!(matches!(
+            replay_loop(builder, &act1, &act2),
+            Err(IntroError::Plan(PlanError::UnsafeEntry(_)))
+        ));
+    }
+
+    #[test]
+    fn facade_can_opt_into_absolute_entries() {
+        let act1 = demo_with_changing_charset(3);
+        let act2 = demo_with_frames(1);
+        let build = replay_loop(
+            Intro::new("intro_main")
+                .drive_ready_refreshes(DEFAULT_DRIVE_READY_REFRESHES)
+                .allow_absolute_entry(true),
+            &act1,
+            &act2,
+        )
+        .unwrap();
+
+        assert!(build
+            .plan
+            .entries
+            .iter()
+            .any(|entry| entry.strategy == BridgeStrategy::Absolute));
     }
 }

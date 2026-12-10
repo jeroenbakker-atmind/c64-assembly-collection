@@ -1,6 +1,6 @@
 use super::{
     model::{Sequence, SequenceStep},
-    resources::{DiskLocation, ResourceId},
+    resources::{BridgeStrategy, DiskLocation, Predecessor, ResourceId},
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -72,6 +72,47 @@ impl ResourceReport {
                 report.need_ms,
                 margin,
                 report.status.as_str(),
+            ));
+        }
+        out
+    }
+}
+
+/// Diagnostics for one generated transition record.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EntryReport {
+    pub target: ResourceId,
+    pub target_name: String,
+    /// 0-based target offset.
+    pub target_offset: u16,
+    pub from: Predecessor,
+    pub from_name: Option<String>,
+    pub strategy: BridgeStrategy,
+    pub bytes: u16,
+    pub offset: u16,
+}
+
+impl EntryReport {
+    pub fn markdown_table(entries: &[EntryReport]) -> String {
+        let mut out = String::new();
+        out.push_str("| edge | target frame | strategy | bytes | offset |\n");
+        out.push_str("|------|-------------:|----------|------:|-------:|\n");
+        for entry in entries {
+            let from = match &entry.from {
+                Predecessor::Boot => "boot".to_string(),
+                Predecessor::Frame { resource, frame } => {
+                    let name = entry.from_name.as_deref().unwrap_or("?");
+                    format!("{name}({resource})@{frame}")
+                }
+            };
+            out.push_str(&format!(
+                "| {from} -> {}@{} | {} | {:?} | {} | {} |\n",
+                entry.target_name,
+                entry.target_offset,
+                entry.target_offset + 1,
+                entry.strategy,
+                entry.bytes,
+                entry.offset,
             ));
         }
         out
@@ -150,9 +191,10 @@ fn walk_steps(steps: &[SequenceStep], state: &mut TimingWalkState) {
                     state.boot_candidate = false;
                 }
             }
-            SequenceStep::RepeatCount { body, .. } | SequenceStep::RepeatUntil { body, .. } => {
+            SequenceStep::RepeatCount { prelude, body, .. } | SequenceStep::RepeatUntil { prelude, body, .. } => {
                 // Loops that only play frames while a load is in flight still
                 // contribute their lead frames to that load.
+                walk_steps(prelude, state);
                 walk_steps(body, state);
             }
             _ => {}
