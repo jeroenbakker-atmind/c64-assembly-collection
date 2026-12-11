@@ -72,6 +72,7 @@ fn install_engine<'a, B: LoaderBackend>(
         .define_address("SCREEN_CHARS_PAGE1", 0x3100)
         .define_address("SCREEN_CHARS_PAGE2", 0x3200)
         .define_address("SCREEN_CHARS_PAGE3", 0x3300)
+        .define_address("SCREEN_CHARS_END", 0x33E8)
         .define_address("SCREEN_COLORS_PAGE0", 0xD800)
         .define_address("SCREEN_COLORS_PAGE1", 0xD900)
         .define_address("SCREEN_COLORS_PAGE2", 0xDA00)

@@ -66,10 +66,10 @@ impl DecoderModule for UpdateTextModeScreen {
                             .inc_addr_offs("SCREEN_CHAR_PTR", 1)
                             .label("update_text_mode_screen__check_done")
                             .lda_addr("SCREEN_CHAR_PTR")
-                            .cmp_imm(0xE8)
+                            .cmp_imm_low("SCREEN_CHARS_END")
                             .bne_addr("update_text_mode_screen__next")
                             .lda_addr_offs("SCREEN_CHAR_PTR", 1)
-                            .cmp_imm(0xC3)
+                            .cmp_imm_high("SCREEN_CHARS_END")
                             .bne_addr("update_text_mode_screen__next")
                             .rts()
                             .build(),

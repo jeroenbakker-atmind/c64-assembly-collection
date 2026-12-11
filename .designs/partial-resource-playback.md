@@ -2047,6 +2047,13 @@ sketch above, or where the code is more specific than the design.
   It sets `MasterPlannerConfig::allow_absolute_entry` without requiring callers
   to construct the full config. The `builder` example uses it because its act
   replays from the last frame back to frame 1 and changes slot 0.
+- **Full-screen writes use the configured screen endpoint.** The absolute entry's
+  `UPDATE_TEXT_MODE_SCREEN` exposed a stale hard-coded end address (`$C3E8`) in
+  the decoder. That matched an old `$C000` test fixture but not the engine's
+  `$3000` screen, so an absolute entry wrote far past screen memory and destroyed
+  the loader state and frame payload. The decoder now compares against
+  `SCREEN_CHARS_END` from the address map, and the CPU test uses a `$3000` screen
+  with a sentinel immediately after the 1000 visible cells.
 - **Test coverage.** The build-time matrix in section 13.1 is implemented in
   `sequence/tests.rs`, and the `GOTO` primitive has a CPU test in
   `tests/scripted_runtime.rs`. `intro.rs` adds façade-level tests for the
