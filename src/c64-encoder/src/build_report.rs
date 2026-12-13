@@ -185,30 +185,34 @@ fn disk_packet_mermaid(disk_name: &str, tracks: &[DiskTrack], labels: &BTreeMap<
     let mut fields = Vec::with_capacity(tracks.len() * bits_per_row);
 
     for (row, track) in tracks.iter().enumerate() {
-        for slot in 0..bits_per_row {
-            let bit = row * bits_per_row + slot;
-            let field = if slot < track.sectors as usize {
-                let label = labels
-                    .get(&(track.track, slot as u8))
-                    .cloned()
-                    .unwrap_or_else(|| "free".to_string());
-                PacketField {
-                    first: bit,
-                    last: bit,
-                    label: format!("T{:02}/S{:02} {label}", track.track, slot),
-                }
-            } else {
-                PacketField {
-                    first: bit,
-                    last: bit,
-                    label: "X".to_string(),
-                }
-            };
-            fields.push(field);
+        let row_base = row * bits_per_row;
+        let mut slot = 0;
+        while slot < bits_per_row {
+            let label = disk_sector_label(track, slot, labels);
+            let mut end = slot;
+            while end + 1 < bits_per_row && disk_sector_label(track, end + 1, labels) == label {
+                end += 1;
+            }
+            fields.push(PacketField {
+                first: row_base + slot,
+                last: row_base + end,
+                label,
+            });
+            slot = end + 1;
         }
     }
 
     render_packet(&format!("Disk {disk_name}"), bits_per_row, &fields)
+}
+
+fn disk_sector_label(track: &DiskTrack, slot: usize, labels: &BTreeMap<(u8, u8), String>) -> String {
+    if slot >= track.sectors as usize {
+        return "X".to_string();
+    }
+    labels
+        .get(&(track.track, slot as u8))
+        .cloned()
+        .unwrap_or_else(|| "free".to_string())
 }
 
 fn memory_packet_mermaid(title: &str, program_len: usize, overlays: &[MemoryOverlay]) -> String {
@@ -332,22 +336,22 @@ mod tests {
         let mut labels = BTreeMap::new();
         labels.insert((1, 0), "act1".to_string());
         labels.insert((18, 0), "index BAM".to_string());
-        labels.insert((18, 1), "index dir".to_string());
+        for sector in 1..19 {
+            labels.insert((18, sector), "index dir".to_string());
+        }
 
         let diagram = disk_packet_mermaid("development", &tracks, &labels);
 
         assert!(diagram.contains("bitsPerRow: 21"));
-        assert!(diagram.contains("T01/S00 act1"));
-        assert!(diagram.contains("T18/S00 index BAM"));
-        assert!(diagram.contains("T18/S01 index dir"));
-        assert!(diagram.contains("0: \"T01/S00 act1\""));
+        assert!(diagram.contains("0: \"act1\""));
+        assert!(diagram.contains("1-20: \"free\""));
+        assert!(diagram.contains("21: \"index BAM\""));
+        assert!(diagram.contains("22-39: \"index dir\""));
         // Track 18 has two non-existent sector slots at indices 19 and 20.
-        assert!(diagram.contains("40: \"X\""));
-        assert!(diagram.contains("41: \"X\""));
+        assert!(diagram.contains("40-41: \"X\""));
         // Track 25 has three non-existent slots.
-        assert!(diagram.contains("60: \"X\""));
-        assert!(diagram.contains("61: \"X\""));
-        assert!(diagram.contains("62: \"X\""));
+        assert!(diagram.contains("60-62: \"X\""));
+        assert!(!diagram.contains("T01/S00"));
     }
 
     #[test]

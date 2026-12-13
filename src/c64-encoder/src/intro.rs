@@ -1008,8 +1008,9 @@ mod tests {
         assert!(report.contains("bitsPerRow: 21"));
         assert!(report.contains("bitsPerRow: 64"));
         assert!(report.contains("index BAM"));
-        assert!(report.contains("T01/S01 act1"));
         assert!(report.contains("| intro | prg |"));
+        assert!(!report.contains("T01/"));
+        assert!(!report.contains("S00"));
         assert!(report.contains("Zero page"));
         assert!(report.contains("KERNAL ROM"));
 

@@ -1116,7 +1116,7 @@ The existing command summary and charset-redundancy report remain unchanged; res
 
 The report contains two Mermaid `packet-beta` diagrams:
 
-- **Disk layout.** One bit per `(track, sector)` with `bitsPerRow` set to the widest track on the disk (21 for a standard 35-track D64). Labels are read from the finished image: mastered resource sectors use their planner names, DOS file sectors use the directory filenames, and track 18 is marked as the index/BAM track. Sectors that do not exist on a shorter track are emitted as `X`.
+- **Disk layout.** One bit per `(track, sector)` with `bitsPerRow` set to the widest track on the disk (21 for a standard 35-track D64). Adjacent sectors on the same track with the same label are merged into one field. Labels are read from the finished image: mastered resource sectors use their planner names, DOS file sectors use the directory filenames, and track 18 is marked as the index/BAM track. Sectors that do not exist on a shorter track are emitted as `X`.
 - **Memory map.** One bit per 64 bytes (`bitsPerRow: 64`, 1024 bits total). Fixed regions cover zero page (four bits), stack/workspace, application, charset, screen and colour RAM, the frame slots, music, I/O, and KERNAL ROM. The generated program end and every resource destination are overlaid from the build, so the diagram shows the actual layout rather than only the nominal plan.
 
 The diagrams are generated in `c64-encoder`, next to the planner and disk writer, so they can reuse `ResourcePlan`, `mastered_ranges_checked()`, and the D64 directory API. The separate `c64-encoder-reporting` crate remains focused on encoding diagnostics.
