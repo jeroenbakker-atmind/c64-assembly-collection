@@ -514,7 +514,7 @@ impl IntroBuild {
             disk.add_bytes(bytes, Petscii::from_str(name), FileType::PRG)?;
         }
 
-        let report = render_build_report(&self.name, disk_name, &disk, &self.plan, &ranges)?;
+        let report = render_build_report(&self.name, disk_name, &disk, &self.plan, &ranges, &self.prg)?;
         let report_path = build_report_path(path, &self.name);
         fs::write(report_path, report)?;
         Ok(())
@@ -1009,10 +1009,10 @@ mod tests {
         assert!(report.contains("bitsPerRow: 32"));
         assert!(report.contains("index BAM"));
         assert!(report.contains("0: \"interleave\""));
-        assert!(report.contains("32-159: \"Application\""));
+        assert!(report.contains("\"Application\""));
+        assert!(report.contains("\"Application free\""));
         assert!(report.contains("256-639: \"Resources\""));
         assert!(!report.contains("Frame slots"));
-        assert!(!report.contains("application free"));
         assert!(report.contains("| intro | prg |"));
         assert!(!report.contains("T01/"));
         assert!(!report.contains("S00"));

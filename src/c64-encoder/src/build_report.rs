@@ -57,6 +57,7 @@ pub fn render_build_report(
     disk: &D64,
     plan: &ResourcePlan,
     ranges: &[MasteredRange],
+    prg: &[u8],
 ) -> io::Result<String> {
     let format = disk.disk_format()?;
     let tracks: Vec<DiskTrack> = (format.first_track..=format.last_track)
@@ -67,8 +68,9 @@ pub fn render_build_report(
         .collect();
     let disk_map = collect_disk_map(disk, plan, ranges)?;
 
+    let program_len = prg.len().saturating_sub(2);
     let disk_diagram = disk_packet_mermaid(disk_name, &tracks, &disk_map.labels);
-    let memory_diagram = memory_packet_mermaid(&format!("Memory map: {intro_name}"));
+    let memory_diagram = memory_packet_mermaid(&format!("Memory map: {intro_name}"), program_len);
 
     let mut out = String::new();
     out.push_str(&format!("# Build report: {intro_name}\n\n"));
@@ -96,10 +98,9 @@ pub fn render_build_report(
     out.push('\n');
     out.push_str(
         "One bit is 64 bytes, so zero page occupies four bits and each row covers 32 bits \
-         (2 KB). The map shows the fixed memory regions only. The current program size, \
-         resource destinations, and frame-slot assignments change as the intro grows, so the \
-         diagram does not enumerate them; the resource table below lists the actual \
-         destinations.\n\n",
+         (2 KB). The application extent is taken from the current build. Resource destinations \
+         and frame-slot assignments change as the intro grows, so the diagram does not \
+         enumerate them; the resource table below lists the actual destinations.\n\n",
     );
     out.push_str("### Resources\n\n");
     out.push_str("| resource | id | dest | bytes | sectors | disk start |\n");
@@ -210,8 +211,8 @@ fn disk_sector_label(track: &DiskTrack, slot: usize, labels: &BTreeMap<(u8, u8),
         .unwrap_or_else(|| "free".to_string())
 }
 
-fn memory_packet_mermaid(title: &str) -> String {
-    let segments = memory_segments();
+fn memory_packet_mermaid(title: &str, program_len: usize) -> String {
+    let segments = memory_segments(program_len);
     let fields: Vec<PacketField> = segments
         .into_iter()
         .map(|segment| PacketField {
@@ -223,12 +224,12 @@ fn memory_packet_mermaid(title: &str) -> String {
     render_packet(title, MEMORY_BITS_PER_ROW, &fields)
 }
 
-fn memory_segments() -> Vec<MemorySegment> {
+fn memory_segments(program_len: usize) -> Vec<MemorySegment> {
     let mut cells: Vec<Option<String>> = vec![None; MEMORY_CELL_COUNT];
 
     fill_cells(&mut cells, 0x0000, 0x00FF, "Zero page");
     fill_cells(&mut cells, 0x0100, 0x07FF, "Stack / KERNAL workspace");
-    fill_cells(&mut cells, 0x0800, 0x27FF, "Application");
+    fill_cells(&mut cells, 0x0800, 0x27FF, "Application free");
     fill_cells(&mut cells, 0x2800, 0x2FFF, "Charset");
     fill_cells(&mut cells, 0x3000, 0x33FF, "Screen RAM");
     fill_cells(&mut cells, 0x3400, 0x3DFF, "Scratch / growth margin");
@@ -242,6 +243,11 @@ fn memory_segments() -> Vec<MemorySegment> {
     fill_cells(&mut cells, 0xD800, 0xDBFF, "Color RAM");
     fill_cells(&mut cells, 0xDC00, 0xDFFF, "CIA / I/O");
     fill_cells(&mut cells, 0xE000, 0xFFFF, "KERNAL ROM");
+
+    if program_len > 0 {
+        let end = (0x0800usize + program_len).min(0x27FF) as u16;
+        fill_cells(&mut cells, 0x0801, end, "Application");
+    }
 
     let mut segments: Vec<MemorySegment> = Vec::new();
     for (bit, label) in cells.into_iter().enumerate() {
@@ -338,8 +344,8 @@ mod tests {
 
     #[test]
     fn memory_packet_covers_64k_in_64_byte_cells() {
-        let segments = memory_segments();
-        let diagram = memory_packet_mermaid("test");
+        let segments = memory_segments(256);
+        let diagram = memory_packet_mermaid("test", 256);
 
         assert!(diagram.contains("bitsPerRow: 32"));
         assert_eq!(segments.first().unwrap().first_bit, 0);
@@ -353,6 +359,7 @@ mod tests {
 
         for required in [
             "Application",
+            "Application free",
             "Charset",
             "Screen RAM",
             "Color RAM",
@@ -370,13 +377,13 @@ mod tests {
     }
 
     #[test]
-    fn memory_packet_reserves_fixed_regions_without_build_specifics() {
-        let segments = memory_segments();
-        let diagram = memory_packet_mermaid("test");
+    fn memory_packet_shows_application_usage_without_resource_names() {
+        let segments = memory_segments(256);
+        let diagram = memory_packet_mermaid("test", 256);
 
         let application = segments.iter().find(|segment| segment.label == "Application").unwrap();
-        assert_eq!(application.first_bit, 0x0800 / MEMORY_CELL_SIZE);
-        assert_eq!(application.last_bit, 0x27FF / MEMORY_CELL_SIZE);
+        assert_eq!(application.first_bit, 0x0801 / MEMORY_CELL_SIZE);
+        assert_eq!(application.last_bit, (0x0800 + 256) / MEMORY_CELL_SIZE);
 
         let resources = segments.iter().find(|segment| segment.label == "Resources").unwrap();
         assert_eq!(resources.first_bit, 0x4000 / MEMORY_CELL_SIZE);
@@ -386,11 +393,11 @@ mod tests {
         assert_eq!(music.first_bit, 0xA000 / MEMORY_CELL_SIZE);
         assert_eq!(music.last_bit, 0xBFFF / MEMORY_CELL_SIZE);
 
-        assert!(diagram.contains("32-159: \"Application\""));
+        assert!(diagram.contains("32-36: \"Application\""));
+        assert!(diagram.contains("37-159: \"Application free\""));
         assert!(diagram.contains("256-639: \"Resources\""));
         assert!(!diagram.contains("act1"));
         assert!(!diagram.contains("Frame slots"));
-        assert!(!diagram.contains("application free"));
     }
 
     #[test]
