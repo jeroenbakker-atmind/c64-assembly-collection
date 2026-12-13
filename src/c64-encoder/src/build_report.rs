@@ -15,7 +15,7 @@ use crate::sequence::ResourcePlan;
 
 const MEMORY_CELL_SIZE: usize = 64;
 const MEMORY_CELL_COUNT: usize = 65536 / MEMORY_CELL_SIZE;
-const MEMORY_BITS_PER_ROW: usize = 64;
+const MEMORY_BITS_PER_ROW: usize = 32;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct DiskTrack {
@@ -35,13 +35,6 @@ struct MemorySegment {
     first_bit: usize,
     last_bit: usize,
     label: String,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct MemoryOverlay {
-    name: String,
-    start: u16,
-    len: usize,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -64,7 +57,6 @@ pub fn render_build_report(
     disk: &D64,
     plan: &ResourcePlan,
     ranges: &[MasteredRange],
-    prg: &[u8],
 ) -> io::Result<String> {
     let format = disk.disk_format()?;
     let tracks: Vec<DiskTrack> = (format.first_track..=format.last_track)
@@ -75,19 +67,8 @@ pub fn render_build_report(
         .collect();
     let disk_map = collect_disk_map(disk, plan, ranges)?;
 
-    let program_len = prg.len().saturating_sub(2);
-    let overlays: Vec<MemoryOverlay> = plan
-        .resources
-        .iter()
-        .map(|resource| MemoryOverlay {
-            name: resource.name.clone(),
-            start: resource.dest,
-            len: resource.encoded_bytes.len(),
-        })
-        .collect();
-
     let disk_diagram = disk_packet_mermaid(disk_name, &tracks, &disk_map.labels);
-    let memory_diagram = memory_packet_mermaid(&format!("Memory map: {intro_name}"), program_len, &overlays);
+    let memory_diagram = memory_packet_mermaid(&format!("Memory map: {intro_name}"));
 
     let mut out = String::new();
     out.push_str(&format!("# Build report: {intro_name}\n\n"));
@@ -96,7 +77,9 @@ pub fn render_build_report(
     out.push('\n');
     out.push_str(
         "`X` marks sectors that do not exist on this disk and `free` marks unused sectors. \
-         Track 18 is the CBM DOS directory/index track.\n\n",
+         `interleave` marks sector 0 on each data track, which the streaming planner skips \
+         because of its interleave rule; DOS files can still use it. Track 18 is the CBM DOS \
+         directory/index track.\n\n",
     );
     out.push_str("### Files\n\n");
     out.push_str("| file | type | first t/s | sectors |\n");
@@ -112,8 +95,11 @@ pub fn render_build_report(
     out.push_str(&memory_diagram);
     out.push('\n');
     out.push_str(
-        "One bit is 64 bytes, so zero page occupies four bits. Resource names show the actual \
-         build destinations.\n\n",
+        "One bit is 64 bytes, so zero page occupies four bits and each row covers 32 bits \
+         (2 KB). The map shows the fixed memory regions only. The current program size, \
+         resource destinations, and frame-slot assignments change as the intro grows, so the \
+         diagram does not enumerate them; the resource table below lists the actual \
+         destinations.\n\n",
     );
     out.push_str("### Resources\n\n");
     out.push_str("| resource | id | dest | bytes | sectors | disk start |\n");
@@ -139,7 +125,16 @@ fn collect_disk_map(disk: &D64, plan: &ResourcePlan, ranges: &[MasteredRange]) -
     let mut labels = BTreeMap::new();
     for track in format.first_track..=format.last_track {
         for sector in 0..format.sectors_in_track(track) {
-            labels.insert((track, sector), "free".to_string());
+            // The planner's interleave permutation starts at physical sector 1,
+            // so sector 0 is outside the resource pool. It is still BAM-free and
+            // DOS files may occupy it, so resources and file chains overwrite
+            // this label below.
+            let label = if sector == 0 && track != format.directory_track {
+                "interleave"
+            } else {
+                "free"
+            };
+            labels.insert((track, sector), label.to_string());
         }
     }
 
@@ -215,8 +210,8 @@ fn disk_sector_label(track: &DiskTrack, slot: usize, labels: &BTreeMap<(u8, u8),
         .unwrap_or_else(|| "free".to_string())
 }
 
-fn memory_packet_mermaid(title: &str, program_len: usize, overlays: &[MemoryOverlay]) -> String {
-    let segments = memory_segments(program_len, overlays);
+fn memory_packet_mermaid(title: &str) -> String {
+    let segments = memory_segments();
     let fields: Vec<PacketField> = segments
         .into_iter()
         .map(|segment| PacketField {
@@ -228,18 +223,18 @@ fn memory_packet_mermaid(title: &str, program_len: usize, overlays: &[MemoryOver
     render_packet(title, MEMORY_BITS_PER_ROW, &fields)
 }
 
-fn memory_segments(program_len: usize, overlays: &[MemoryOverlay]) -> Vec<MemorySegment> {
+fn memory_segments() -> Vec<MemorySegment> {
     let mut cells: Vec<Option<String>> = vec![None; MEMORY_CELL_COUNT];
 
     fill_cells(&mut cells, 0x0000, 0x00FF, "Zero page");
     fill_cells(&mut cells, 0x0100, 0x07FF, "Stack / KERNAL workspace");
-    fill_cells(&mut cells, 0x0800, 0x27FF, "application free");
+    fill_cells(&mut cells, 0x0800, 0x27FF, "Application");
     fill_cells(&mut cells, 0x2800, 0x2FFF, "Charset");
     fill_cells(&mut cells, 0x3000, 0x33FF, "Screen RAM");
     fill_cells(&mut cells, 0x3400, 0x3DFF, "Scratch / growth margin");
     fill_cells(&mut cells, 0x3E00, 0x3EFF, "Runtime status");
     fill_cells(&mut cells, 0x3F00, 0x3FFF, "Spare program RAM");
-    fill_cells(&mut cells, 0x4000, 0x9FFF, "Frame slots");
+    fill_cells(&mut cells, 0x4000, 0x9FFF, "Resources");
     fill_cells(&mut cells, 0xA000, 0xBFFF, "Music region");
     fill_cells(&mut cells, 0xC000, 0xCFFF, "Free RAM");
     fill_cells(&mut cells, 0xD000, 0xD3FF, "VIC-II registers");
@@ -247,19 +242,6 @@ fn memory_segments(program_len: usize, overlays: &[MemoryOverlay]) -> Vec<Memory
     fill_cells(&mut cells, 0xD800, 0xDBFF, "Color RAM");
     fill_cells(&mut cells, 0xDC00, 0xDFFF, "CIA / I/O");
     fill_cells(&mut cells, 0xE000, 0xFFFF, "KERNAL ROM");
-
-    if program_len > 0 {
-        let end = (0x0800usize + program_len).min(0x27FF) as u16;
-        fill_cells(&mut cells, 0x0801, end, "application");
-    }
-
-    for overlay in overlays {
-        if overlay.len == 0 || overlay.start as usize >= 0x10000 {
-            continue;
-        }
-        let end = (overlay.start as usize + overlay.len - 1).min(0xFFFF) as u16;
-        fill_cells(&mut cells, overlay.start, end, overlay.name.clone());
-    }
 
     let mut segments: Vec<MemorySegment> = Vec::new();
     for (bit, label) in cells.into_iter().enumerate() {
@@ -356,8 +338,10 @@ mod tests {
 
     #[test]
     fn memory_packet_covers_64k_in_64_byte_cells() {
-        let segments = memory_segments(0, &[]);
+        let segments = memory_segments();
+        let diagram = memory_packet_mermaid("test");
 
+        assert!(diagram.contains("bitsPerRow: 32"));
         assert_eq!(segments.first().unwrap().first_bit, 0);
         assert_eq!(segments.last().unwrap().last_bit, 1023);
         for pair in segments.windows(2) {
@@ -368,10 +352,11 @@ mod tests {
         assert_eq!((zero_page.first_bit, zero_page.last_bit), (0, 3));
 
         for required in [
+            "Application",
             "Charset",
             "Screen RAM",
             "Color RAM",
-            "frame slots",
+            "Resources",
             "Music region",
             "KERNAL ROM",
         ] {
@@ -385,30 +370,27 @@ mod tests {
     }
 
     #[test]
-    fn memory_packet_overlays_program_and_resource_names() {
-        let overlays = [
-            MemoryOverlay {
-                name: "act1".to_string(),
-                start: 0x4000,
-                len: 0x2000,
-            },
-            MemoryOverlay {
-                name: "music".to_string(),
-                start: 0xA000,
-                len: 0x100,
-            },
-        ];
-        let segments = memory_segments(256, &overlays);
+    fn memory_packet_reserves_fixed_regions_without_build_specifics() {
+        let segments = memory_segments();
+        let diagram = memory_packet_mermaid("test");
 
-        let program = segments.iter().find(|segment| segment.label == "application").unwrap();
-        assert_eq!(program.first_bit, 0x0801 / MEMORY_CELL_SIZE);
-        assert_eq!(program.last_bit, (0x0800 + 256) / MEMORY_CELL_SIZE);
+        let application = segments.iter().find(|segment| segment.label == "Application").unwrap();
+        assert_eq!(application.first_bit, 0x0800 / MEMORY_CELL_SIZE);
+        assert_eq!(application.last_bit, 0x27FF / MEMORY_CELL_SIZE);
 
-        let act1 = segments.iter().find(|segment| segment.label == "act1").unwrap();
-        assert_eq!(act1.first_bit, 0x4000 / MEMORY_CELL_SIZE);
-        assert_eq!(act1.last_bit, 0x5FFF / MEMORY_CELL_SIZE);
+        let resources = segments.iter().find(|segment| segment.label == "Resources").unwrap();
+        assert_eq!(resources.first_bit, 0x4000 / MEMORY_CELL_SIZE);
+        assert_eq!(resources.last_bit, 0x9FFF / MEMORY_CELL_SIZE);
 
-        assert!(segments.iter().any(|segment| segment.label == "music"));
+        let music = segments.iter().find(|segment| segment.label == "Music region").unwrap();
+        assert_eq!(music.first_bit, 0xA000 / MEMORY_CELL_SIZE);
+        assert_eq!(music.last_bit, 0xBFFF / MEMORY_CELL_SIZE);
+
+        assert!(diagram.contains("32-159: \"Application\""));
+        assert!(diagram.contains("256-639: \"Resources\""));
+        assert!(!diagram.contains("act1"));
+        assert!(!diagram.contains("Frame slots"));
+        assert!(!diagram.contains("application free"));
     }
 
     #[test]
