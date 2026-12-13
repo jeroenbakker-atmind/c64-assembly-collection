@@ -1,3 +1,4 @@
+pub mod build_report;
 pub mod builder;
 pub mod charmap;
 pub mod command;

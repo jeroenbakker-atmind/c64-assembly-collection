@@ -4,7 +4,7 @@
 //! façade owns planner defaults, contiguous frame-slot allocation, emission,
 //! application assembly, validation, timing reports, and disk mastering order.
 
-use std::{collections::BTreeMap, error, fmt, io, path::Path};
+use std::{collections::BTreeMap, error, fmt, fs, io, path::Path};
 
 use c64::create_disk::{initialize_disk, write_master_ranges, PackageDisk};
 use c64_assembler::{
@@ -19,6 +19,7 @@ use cbm::{
 };
 
 use crate::{
+    build_report::render_build_report,
     builder::demo::DemoBuilder,
     command::modules::EngineBuilder,
     sequence::{
@@ -450,6 +451,7 @@ impl IntroBuilder {
         }
 
         Ok(IntroBuild {
+            name: entry_label,
             prg,
             plan,
             sequence,
@@ -478,6 +480,7 @@ pub struct Intro;
 /// Completed build. All composition details are private; use the accessors.
 #[derive(Debug, Clone)]
 pub struct IntroBuild {
+    name: String,
     prg: Vec<u8>,
     plan: ResourcePlan,
     sequence: Sequence,
@@ -500,16 +503,30 @@ impl IntroBuild {
     }
 
     /// Master raw resource regions first, then add the intro PRG and any
-    /// explicitly registered extra PRGs as ordinary DOS files.
+    /// explicitly registered extra PRGs as ordinary DOS files. The finished
+    /// layout is also written to `build-<introname>.md` next to the disk.
     pub fn write_disk(self, path: &Path, disk_name: &str, disk_id: &[u8], prg_name: &str) -> Result<(), IntroError> {
+        let ranges = self.plan.mastered_ranges_checked()?;
         let mut disk = initialize_disk(path, Petscii::from_str(disk_name), Id::from_bytes(disk_id))?;
-        write_master_ranges(&mut disk, &self.plan.mastered_ranges_checked()?)?;
+        write_master_ranges(&mut disk, &ranges)?;
         disk.add_bytes(&self.prg, Petscii::from_str(prg_name), FileType::PRG)?;
         for (name, bytes) in &self.extra_prgs {
             disk.add_bytes(bytes, Petscii::from_str(name), FileType::PRG)?;
         }
+
+        let report = render_build_report(&self.name, disk_name, &disk, &self.plan, &ranges, &self.prg)?;
+        let report_path = build_report_path(path, &self.name);
+        fs::write(report_path, report)?;
         Ok(())
     }
+}
+
+fn build_report_path(disk_path: &Path, intro_name: &str) -> std::path::PathBuf {
+    let directory = disk_path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    directory.join(format!("build-{intro_name}.md"))
 }
 
 fn build_resources(
@@ -963,6 +980,8 @@ mod tests {
     #[test]
     fn write_disk_masters_before_adding_dos_files() {
         let path = temp_disk_path("order");
+        let report_path = build_report_path(&path, "intro_main");
+        let _ = fs::remove_file(&report_path);
         let build = facade_build(&demo_with_frames(3), &demo_with_frames(1));
         let expected_prg = build.prg().to_vec();
         let ranges = build.plan.mastered_ranges_checked().unwrap();
@@ -983,8 +1002,20 @@ mod tests {
         location.1 = sector;
         assert_eq!(disk.read_sector(location).unwrap(), first.sectors[0].to_vec());
 
+        let report = fs::read_to_string(&report_path).unwrap();
+        assert!(report.contains("# Build report: intro_main"));
+        assert!(report.contains("packet-beta"));
+        assert!(report.contains("bitsPerRow: 21"));
+        assert!(report.contains("bitsPerRow: 64"));
+        assert!(report.contains("index BAM"));
+        assert!(report.contains("T01/S01 act1"));
+        assert!(report.contains("| intro | prg |"));
+        assert!(report.contains("Zero page"));
+        assert!(report.contains("KERNAL ROM"));
+
         drop(disk);
         fs::remove_file(&path).unwrap();
+        fs::remove_file(&report_path).unwrap();
     }
 
     #[test]
