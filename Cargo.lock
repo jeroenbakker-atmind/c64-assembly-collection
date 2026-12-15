@@ -51,7 +51,6 @@ dependencies = [
  "c64-encoder",
  "cbm",
  "clap 4.0.26",
- "cube-encoder",
  "png",
 ]
 

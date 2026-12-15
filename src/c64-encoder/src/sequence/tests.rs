@@ -4,7 +4,7 @@ use c64_assembler::{instruction::operation::Operation, memory::address_mode::Add
 use c64_colors::colors::Color;
 
 use crate::{
-    builder::{demo::DemoBuilder, frame::FrameBuilder},
+    builder::{frame::FrameBuilder, frames::EncodedFrames},
     command::{
         update_chars::{UpdateChar, UpdateCharsU16Encoded},
         GOTO,
@@ -526,12 +526,12 @@ fn demo_is_one_resource_spanning_as_many_slots_as_needed() {
     let mut config = MasterPlannerConfig::default();
     config.slot_size = 32;
     let mut planner = MasterPlanner::new(config).unwrap();
-    let mut demo = DemoBuilder::default();
+    let mut demo = EncodedFrames::default();
     for _ in 0..12 {
         demo.frame(FrameBuilder::default().clear_screen_chars(0).build());
     }
 
-    let id = planner.add_demo_resource(1, "act1", &demo).unwrap();
+    let id = planner.add_encoded_frames(1, "act1", &demo).unwrap();
     let plan = planner.build().unwrap();
 
     assert_eq!(plan.resources.len(), 1);
@@ -698,8 +698,8 @@ fn slot_allocator_rejects_lifetime_changes_inside_loops() {
     assert!(plan.allocate_slots(&sequence).is_err());
 }
 
-fn demo_with_screen_fills(fills: &[u8]) -> DemoBuilder {
-    let mut demo = DemoBuilder::default();
+fn demo_with_screen_fills(fills: &[u8]) -> EncodedFrames {
+    let mut demo = EncodedFrames::default();
     for fill in fills {
         let mut frame = FrameBuilder::default();
         frame.update_text_mode_screen(crate::command::update_text_mode_screen::UpdateTextModeScreen::filled(
@@ -723,7 +723,7 @@ fn strip_goto(mut bytes: Vec<u8>) -> Vec<u8> {
 fn non_sequential_play_generates_an_entry_record() {
     let mut planner = MasterPlanner::with_defaults().unwrap();
     let id = planner
-        .add_demo_resource(1, "act", &demo_with_screen_fills(&[0x20, 0x21, 0x22]))
+        .add_encoded_frames(1, "act", &demo_with_screen_fills(&[0x20, 0x21, 0x22]))
         .unwrap();
     let mut sequence = Sequence::new("intro")
         .init()
@@ -777,9 +777,9 @@ fn non_sequential_play_generates_an_entry_record() {
 /// A cheap demo whose frames differ only in border colour. Each record is
 /// exactly `u16 command_count + opcode + colour` = 3 bytes, which keeps
 /// resolver tests fast while still giving every frame a distinct state.
-fn demo_with_border_colors(count: usize) -> DemoBuilder {
+fn demo_with_border_colors(count: usize) -> EncodedFrames {
     let colors = Color::all();
-    let mut demo = DemoBuilder::default();
+    let mut demo = EncodedFrames::default();
     for index in 0..count {
         let mut frame = FrameBuilder::default();
         frame.set_border_color(colors[index % colors.len()]);
@@ -788,8 +788,8 @@ fn demo_with_border_colors(count: usize) -> DemoBuilder {
     demo
 }
 
-fn demo_with_slot_zero_glyph(glyph: u64) -> DemoBuilder {
-    let mut demo = DemoBuilder::default();
+fn demo_with_slot_zero_glyph(glyph: u64) -> EncodedFrames {
+    let mut demo = EncodedFrames::default();
     let mut frame = FrameBuilder::default();
     frame.update_charmap_u16(UpdateCharsU16Encoded {
         chars: vec![UpdateChar { char: 0, data: glyph }],
@@ -802,7 +802,7 @@ fn demo_with_slot_zero_glyph(glyph: u64) -> DemoBuilder {
 fn resolver_assigns_entries_for_the_motivating_script() {
     let mut planner = MasterPlanner::with_defaults().unwrap();
     let id = planner
-        .add_demo_resource(1, "a", &demo_with_border_colors(100))
+        .add_encoded_frames(1, "a", &demo_with_border_colors(100))
         .unwrap();
 
     let mut sequence = Sequence::new("intro")
@@ -878,7 +878,7 @@ fn resolver_assigns_entries_for_the_motivating_script() {
 #[test]
 fn resolver_peels_counted_loops() {
     let mut planner = MasterPlanner::with_defaults().unwrap();
-    let id = planner.add_demo_resource(1, "a", &demo_with_border_colors(4)).unwrap();
+    let id = planner.add_encoded_frames(1, "a", &demo_with_border_colors(4)).unwrap();
 
     let mut sequence = Sequence::new("intro")
         .init()
@@ -919,7 +919,7 @@ fn resolver_peels_counted_loops() {
 #[test]
 fn already_resolved_site_is_an_ambiguity_error() {
     let mut planner = MasterPlanner::with_defaults().unwrap();
-    let id = planner.add_demo_resource(1, "a", &demo_with_border_colors(2)).unwrap();
+    let id = planner.add_encoded_frames(1, "a", &demo_with_border_colors(2)).unwrap();
 
     let mut sequence = Sequence::new("bad").init().load(id).wait_loaded().play(id, 0, 1).end();
     // Simulate a shared emitted site that was resolved once already.
@@ -942,7 +942,9 @@ fn already_resolved_site_is_an_ambiguity_error() {
 #[test]
 fn playback_uses_frame_offsets_not_frame_numbers() {
     let mut planner = MasterPlanner::with_defaults().unwrap();
-    let id = planner.add_demo_resource(1, "a", &demo_with_border_colors(20)).unwrap();
+    let id = planner
+        .add_encoded_frames(1, "a", &demo_with_border_colors(20))
+        .unwrap();
     let plan = planner.build().unwrap();
     let layout = plan.resources[id as usize].layout().unwrap();
 
@@ -959,7 +961,7 @@ fn playback_uses_frame_offsets_not_frame_numbers() {
 fn generated_entry_ends_with_a_goto_to_the_next_frame() {
     let mut planner = MasterPlanner::with_defaults().unwrap();
     let id = planner
-        .add_demo_resource(1, "act", &demo_with_screen_fills(&[0x20, 0x21, 0x22]))
+        .add_encoded_frames(1, "act", &demo_with_screen_fills(&[0x20, 0x21, 0x22]))
         .unwrap();
     let mut sequence = Sequence::new("intro")
         .init()
@@ -997,7 +999,7 @@ fn forced_entry(fills: &[u8], strategy: TransitionStrategy, allow_absolute: bool
     planner.config.transition_strategy = strategy;
     planner.config.allow_absolute_entry = allow_absolute;
     let id = planner
-        .add_demo_resource(1, "act", &demo_with_screen_fills(fills))
+        .add_encoded_frames(1, "act", &demo_with_screen_fills(fills))
         .unwrap();
     let mut sequence = Sequence::new("intro")
         .init()
@@ -1044,10 +1046,10 @@ fn unsafe_edge_planner(allow_absolute: bool) -> (MasterPlanner, Sequence) {
     let mut planner = MasterPlanner::with_defaults().unwrap();
     planner.config.allow_absolute_entry = allow_absolute;
     let a = planner
-        .add_demo_resource(1, "a", &demo_with_slot_zero_glyph(u64::MAX))
+        .add_encoded_frames(1, "a", &demo_with_slot_zero_glyph(u64::MAX))
         .unwrap();
     let b = planner
-        .add_demo_resource(2, "b", &demo_with_slot_zero_glyph(0x0F0F_0F0F_0F0F_0F0F))
+        .add_encoded_frames(2, "b", &demo_with_slot_zero_glyph(0x0F0F_0F0F_0F0F_0F0F))
         .unwrap();
 
     let sequence = Sequence::new("intro")
@@ -1106,7 +1108,7 @@ fn transition_larger_than_a_slot_is_an_out_of_memory_error() {
     let mut config = MasterPlannerConfig::default();
     config.slot_size = 7;
     let mut planner = MasterPlanner::new(config).unwrap();
-    let id = planner.add_demo_resource(1, "a", &demo_with_border_colors(2)).unwrap();
+    let id = planner.add_encoded_frames(1, "a", &demo_with_border_colors(2)).unwrap();
     let mut sequence = Sequence::new("intro")
         .init()
         .load(id)
@@ -1128,7 +1130,7 @@ fn finalize_grows_slot_count_when_entries_do_not_fit() {
     let mut config = MasterPlannerConfig::default();
     config.slot_size = 16;
     let mut planner = MasterPlanner::new(config).unwrap();
-    let id = planner.add_demo_resource(1, "a", &demo_with_border_colors(3)).unwrap();
+    let id = planner.add_encoded_frames(1, "a", &demo_with_border_colors(3)).unwrap();
     assert_eq!(planner.resource(id).unwrap().slot_count, 1);
 
     let mut sequence = Sequence::new("intro")

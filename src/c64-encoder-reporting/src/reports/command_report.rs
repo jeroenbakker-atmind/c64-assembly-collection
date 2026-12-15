@@ -2,7 +2,7 @@ use std::collections::HashMap;
 
 use c64::markdown::table::{ColumnAlign, MarkdownTable};
 use c64_encoder::{
-    builder::demo::DemoBuilder,
+    builder::frames::EncodedFrames,
     command::{
         update_screen_blocks::BlockKind, CLEAR_SCREEN_CHAR, PARTIAL_UPDATE_TEXT_MODE_SCREEN, SET_BORDER_COLOR,
         SET_PALETTE4, UPDATE_CHARS_RANGED_U16, UPDATE_CHARS_U16, UPDATE_SCREEN_CHARS_RLE, UPDATE_TEXT_MODE_SCREEN,
@@ -43,7 +43,7 @@ pub fn fmt_num(value: usize) -> String {
     result
 }
 
-pub fn build_command_summary(act: u32, strategy: &str, demo: &DemoBuilder, stream_bytes: usize) -> CommandSummary {
+pub fn build_command_summary(act: u32, strategy: &str, demo: &EncodedFrames, stream_bytes: usize) -> CommandSummary {
     let mut summary = CommandSummary {
         act,
         strategy: strategy.to_string(),

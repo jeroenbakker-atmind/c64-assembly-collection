@@ -3,7 +3,7 @@ use std::fmt;
 
 use c64::create_disk::MasteredRange;
 
-use crate::builder::demo::DemoBuilder;
+use crate::builder::frames::EncodedFrames;
 use crate::command::{goto::GotoFrame, Command};
 use crate::encoder::{
     transition::{build_absolute_entry, build_bridge, native_frame_is_safe},
@@ -412,13 +412,18 @@ impl MasterPlanner {
         Ok(id)
     }
 
-    /// Add one encoded act as a single frame resource. The whole act is one
-    /// load range; it may occupy several consecutive frame slots.
-    pub fn add_demo_resource(&mut self, act: u32, name: &str, demo: &DemoBuilder) -> Result<ResourceId, PlanError> {
-        if demo.frames.is_empty() {
+    /// Add one encoded frame sequence as a single frame resource. The whole
+    /// sequence is one load range; it may occupy several consecutive frame slots.
+    pub fn add_encoded_frames(
+        &mut self,
+        act: u32,
+        name: &str,
+        frames: &EncodedFrames,
+    ) -> Result<ResourceId, PlanError> {
+        if frames.frames.is_empty() {
             return Err(PlanError::InvalidResource(format!("{name}: no frames")));
         }
-        if demo.frames.len() > u16::MAX as usize {
+        if frames.frames.len() > u16::MAX as usize {
             return Err(PlanError::InvalidResource(format!(
                 "{name}: more than {} frames",
                 u16::MAX
@@ -426,7 +431,7 @@ impl MasterPlanner {
         }
 
         let mut encoded_bytes = Vec::new();
-        for (index, frame) in demo.frames.iter().enumerate() {
+        for (index, frame) in frames.frames.iter().enumerate() {
             let frame_number = index + 1;
             let bytes = frame.frame_record_bytes();
             if bytes.len() > self.config.slot_size as usize {
@@ -439,7 +444,7 @@ impl MasterPlanner {
             encoded_bytes.extend_from_slice(&bytes);
         }
 
-        self.add_frame_resource(name, act, 1, demo.frames.len() as u16, encoded_bytes)
+        self.add_frame_resource(name, act, 1, frames.frames.len() as u16, encoded_bytes)
     }
 
     pub fn id(&self, name: &str) -> Result<ResourceId, PlanError> {

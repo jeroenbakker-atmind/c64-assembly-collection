@@ -4,7 +4,11 @@
 //! façade owns planner defaults, contiguous frame-slot allocation, emission,
 //! application assembly, validation, timing reports, and disk mastering order.
 
-use std::{collections::BTreeMap, error, fmt, fs, io, path::Path};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    error, fmt, fs, io,
+    path::{Path, PathBuf},
+};
 
 use c64::create_disk::{initialize_disk, write_master_ranges, PackageDisk};
 use c64_assembler::{
@@ -20,13 +24,16 @@ use cbm::{
 
 use crate::{
     build_report::render_build_report,
-    builder::demo::DemoBuilder,
     command::modules::EngineBuilder,
+    render_resource::{encode_render_resource, PlaybackRange, RenderResource, RenderResourceError, ResourceUsage},
     sequence::{
         EmitError, MasterPlanner, MasterPlannerConfig, PlanError, ResourceId, ResourcePlan, ResourceReport, Sequence,
         SequenceEmitter, SequenceStep,
     },
 };
+
+#[cfg(test)]
+use crate::builder::frames::EncodedFrames;
 
 pub use crate::sequence::Condition;
 
@@ -47,6 +54,7 @@ pub enum IntroError {
     Io(io::Error),
     UnknownResource(String),
     InvalidScript(String),
+    RenderResource(RenderResourceError),
     ProgramTooLarge { end: u16, limit: u16 },
 }
 
@@ -59,6 +67,7 @@ impl fmt::Display for IntroError {
             IntroError::Io(error) => write!(f, "disk error: {error}"),
             IntroError::UnknownResource(name) => write!(f, "unknown resource {name}"),
             IntroError::InvalidScript(message) => write!(f, "invalid intro script: {message}"),
+            IntroError::RenderResource(error) => write!(f, "{error}"),
             IntroError::ProgramTooLarge { end, limit } => {
                 write!(f, "intro program ends at ${end:04X}; limit is ${limit:04X}")
             }
@@ -72,6 +81,7 @@ impl error::Error for IntroError {
             IntroError::Plan(error) => Some(error),
             IntroError::Emit(error) => Some(error),
             IntroError::Io(error) => Some(error),
+            IntroError::RenderResource(error) => Some(error),
             _ => None,
         }
     }
@@ -98,6 +108,12 @@ impl From<AssemblerError> for IntroError {
 impl From<io::Error> for IntroError {
     fn from(error: io::Error) -> Self {
         IntroError::Io(error)
+    }
+}
+
+impl From<RenderResourceError> for IntroError {
+    fn from(error: RenderResourceError) -> Self {
+        IntroError::RenderResource(error)
     }
 }
 
@@ -302,12 +318,47 @@ struct ExplicitFrame {
     bytes: Vec<u8>,
 }
 
+#[derive(Debug, Clone)]
+enum FrameResourceRegistration {
+    RenderPath {
+        name: String,
+        path: PathBuf,
+    },
+    #[cfg(test)]
+    Encoded {
+        name: String,
+        frames: EncodedFrames,
+    },
+}
+
+impl FrameResourceRegistration {
+    fn name(&self) -> &str {
+        match self {
+            FrameResourceRegistration::RenderPath { name, .. } => name,
+            #[cfg(test)]
+            FrameResourceRegistration::Encoded { name, .. } => name,
+        }
+    }
+}
+
+struct PreparedFrameResource {
+    name: String,
+    frame_count: u16,
+    source: PreparedFrameResourceSource,
+}
+
+enum PreparedFrameResourceSource {
+    Render(RenderResource),
+    #[cfg(test)]
+    Encoded(EncodedFrames),
+}
+
 /// Entry point for a short, author-facing intro file.
 #[derive(Debug, Clone)]
 pub struct IntroBuilder {
     entry_label: String,
     drive_ready_refreshes: u8,
-    frame_resources: Vec<(String, DemoBuilder)>,
+    frame_resources: Vec<FrameResourceRegistration>,
     frames: Vec<ExplicitFrame>,
     blobs: Vec<(String, Vec<u8>)>,
     planner_config: Option<MasterPlannerConfig>,
@@ -321,9 +372,22 @@ impl IntroBuilder {
         self
     }
 
-    /// Register one whole frame resource. Acts are numbered by registration order.
-    pub fn resource(mut self, name: impl Into<String>, demo: &DemoBuilder) -> Self {
-        self.frame_resources.push((name.into(), demo.clone()));
+    /// Register one whole frame resource from a rendered frame directory.
+    /// Acts are numbered by registration order.
+    pub fn resource(mut self, name: impl Into<String>, path: impl AsRef<Path>) -> Self {
+        self.frame_resources.push(FrameResourceRegistration::RenderPath {
+            name: name.into(),
+            path: path.as_ref().to_path_buf(),
+        });
+        self
+    }
+
+    #[cfg(test)]
+    fn resource_encoded(mut self, name: impl Into<String>, frames: &EncodedFrames) -> Self {
+        self.frame_resources.push(FrameResourceRegistration::Encoded {
+            name: name.into(),
+            frames: frames.clone(),
+        });
         self
     }
 
@@ -395,25 +459,78 @@ impl IntroBuilder {
             None => MasterPlanner::with_defaults()?,
         };
 
-        let mut frame_ids = Vec::new();
-        for (act, (name, demo)) in frame_resources.iter().enumerate() {
-            let id = planner.add_demo_resource(act as u32 + 1, name, demo)?;
-            frame_ids.push((name.clone(), id));
+        validate_resource_names(&frame_resources, &frames, &blobs)?;
+
+        let mut prepared_frame_resources = Vec::with_capacity(frame_resources.len());
+        for registration in frame_resources {
+            match registration {
+                FrameResourceRegistration::RenderPath { name, path } => {
+                    let resource = RenderResource::from_path(&path)?;
+                    let frame_count = resource.frame_count();
+                    prepared_frame_resources.push(PreparedFrameResource {
+                        name,
+                        frame_count,
+                        source: PreparedFrameResourceSource::Render(resource),
+                    });
+                }
+                #[cfg(test)]
+                FrameResourceRegistration::Encoded { name, frames } => {
+                    if frames.frames.is_empty() {
+                        return Err(PlanError::InvalidResource(format!("{name}: no frames")).into());
+                    }
+                    if frames.frames.len() > u16::MAX as usize {
+                        return Err(
+                            PlanError::InvalidResource(format!("{name}: more than {} frames", u16::MAX)).into(),
+                        );
+                    }
+                    let frame_count = frames.frames.len() as u16;
+                    prepared_frame_resources.push(PreparedFrameResource {
+                        name,
+                        frame_count,
+                        source: PreparedFrameResourceSource::Encoded(frames),
+                    });
+                }
+            }
         }
 
-        let mut explicit_frame_ids = Vec::new();
-        for frame in frames {
-            let id = planner.add_frame_resource(frame.name.clone(), frame.act, frame.first, frame.last, frame.bytes)?;
-            explicit_frame_ids.push((frame.name, id));
+        if prepared_frame_resources.len() + frames.len() + blobs.len() > u8::MAX as usize {
+            return Err(PlanError::TooManyResources.into());
         }
 
-        let mut blob_ids = Vec::new();
-        for (name, bytes) in blobs {
-            let id = planner.add_blob(name.clone(), bytes)?;
-            blob_ids.push((name, id));
+        let mut resources = IntroResources::default();
+        let mut next_id: ResourceId = 0;
+        for frame_resource in &prepared_frame_resources {
+            resources.frame_resources.insert(
+                frame_resource.name.clone(),
+                FrameResource {
+                    id: next_id,
+                    frames: frame_resource.frame_count,
+                },
+            );
+            next_id += 1;
         }
-
-        let resources = build_resources(&planner, frame_ids, explicit_frame_ids, blob_ids)?;
+        for frame in &frames {
+            if frame.last < frame.first {
+                return Err(PlanError::InvalidResource(format!("{}: last_frame < first_frame", frame.name)).into());
+            }
+            let frame_count = frame
+                .last
+                .checked_sub(frame.first)
+                .and_then(|count| count.checked_add(1))
+                .ok_or_else(|| PlanError::InvalidResource(format!("{}: frame range overflows", frame.name)))?;
+            resources.frame_resources.insert(
+                frame.name.clone(),
+                FrameResource {
+                    id: next_id,
+                    frames: frame_count,
+                },
+            );
+            next_id += 1;
+        }
+        for (name, _) in &blobs {
+            resources.blobs.insert(name.clone(), Blob { id: next_id });
+            next_id += 1;
+        }
 
         let mut base_sequence = Sequence::new(&entry_label).init();
         if drive_ready_refreshes > 0 {
@@ -427,6 +544,40 @@ impl IntroBuilder {
         script(&resources, &mut script_builder)?;
         if let Some(message) = script_builder.error {
             return Err(IntroError::InvalidScript(message));
+        }
+
+        let usages = collect_resource_usages(&script_builder.sequence, prepared_frame_resources.len());
+        let mut encoded_frame_resources = Vec::with_capacity(prepared_frame_resources.len());
+        for (frame_resource, usage) in prepared_frame_resources.into_iter().zip(usages) {
+            let frames = match frame_resource.source {
+                PreparedFrameResourceSource::Render(render_resource) => {
+                    let encoded = encode_render_resource(&render_resource, &usage)?;
+                    if encoded.frames.frames.len() != frame_resource.frame_count as usize {
+                        return Err(PlanError::InvalidResource(format!(
+                            "{}: encoder produced {} frames, expected {}",
+                            frame_resource.name,
+                            encoded.frames.frames.len(),
+                            frame_resource.frame_count
+                        ))
+                        .into());
+                    }
+                    encoded.frames
+                }
+                #[cfg(test)]
+                PreparedFrameResourceSource::Encoded(frames) => frames,
+            };
+            encoded_frame_resources.push((frame_resource.name, frames));
+        }
+
+        for (act, (name, frames)) in encoded_frame_resources.iter().enumerate() {
+            let id = planner.add_encoded_frames(act as u32 + 1, name, frames)?;
+            debug_assert_eq!(id as usize, act);
+        }
+        for frame in frames {
+            planner.add_frame_resource(frame.name.clone(), frame.act, frame.first, frame.last, frame.bytes)?;
+        }
+        for (name, bytes) in blobs {
+            planner.add_blob(name.clone(), bytes)?;
         }
 
         let mut sequence = script_builder.sequence.end();
@@ -529,35 +680,65 @@ fn build_report_path(disk_path: &Path, intro_name: &str) -> std::path::PathBuf {
     directory.join(format!("build-{intro_name}.md"))
 }
 
-fn build_resources(
-    planner: &MasterPlanner,
-    frame_ids: Vec<(String, ResourceId)>,
-    explicit_frame_ids: Vec<(String, ResourceId)>,
-    blob_ids: Vec<(String, ResourceId)>,
-) -> Result<IntroResources, IntroError> {
-    let mut resources = IntroResources::default();
-
-    for (name, id) in frame_ids.into_iter().chain(explicit_frame_ids) {
-        resources
-            .frame_resources
-            .insert(name, frame_resource_from_planner(planner, id)?);
+fn validate_resource_names(
+    frame_resources: &[FrameResourceRegistration],
+    frames: &[ExplicitFrame],
+    blobs: &[(String, Vec<u8>)],
+) -> Result<(), PlanError> {
+    let mut seen = BTreeSet::new();
+    let names = frame_resources
+        .iter()
+        .map(FrameResourceRegistration::name)
+        .chain(frames.iter().map(|frame| frame.name.as_str()))
+        .chain(blobs.iter().map(|(name, _)| name.as_str()));
+    for name in names {
+        if name.is_empty() {
+            return Err(PlanError::InvalidResource("name must not be empty".to_string()));
+        }
+        if !seen.insert(name) {
+            return Err(PlanError::DuplicateName(name.to_string()));
+        }
     }
-
-    for (name, id) in blob_ids {
-        resources.blobs.insert(name, Blob { id });
-    }
-
-    Ok(resources)
+    Ok(())
 }
 
-fn frame_resource_from_planner(planner: &MasterPlanner, id: ResourceId) -> Result<FrameResource, IntroError> {
-    let frame = planner
-        .frame_range_by_id(id)
-        .ok_or_else(|| IntroError::InvalidScript(format!("resource {id} has no frame range")))?;
-    Ok(FrameResource {
-        id,
-        frames: frame.frame_count(),
-    })
+fn collect_resource_usages(sequence: &Sequence, resource_count: usize) -> Vec<ResourceUsage> {
+    let mut usages = vec![ResourceUsage::default(); resource_count];
+    collect_usage_from_steps(&sequence.steps, &mut usages);
+    usages
+}
+
+fn collect_usage_from_steps(steps: &[SequenceStep], usages: &mut [ResourceUsage]) {
+    for step in steps {
+        match step {
+            SequenceStep::PlayFrames {
+                resource,
+                offset,
+                count,
+                ..
+            } => {
+                if let Some(usage) = usages.get_mut(*resource as usize) {
+                    usage.plays.push(PlaybackRange {
+                        offset: *offset,
+                        count: *count,
+                    });
+                }
+            }
+            SequenceStep::StreamPart { previous, frames, .. } => {
+                if let Some(usage) = usages.get_mut(*previous as usize) {
+                    usage.plays.push(PlaybackRange {
+                        offset: 0,
+                        count: *frames,
+                    });
+                }
+            }
+            SequenceStep::RepeatCount { prelude, body, .. } | SequenceStep::RepeatUntil { prelude, body, .. } => {
+                collect_usage_from_steps(prelude, usages);
+                collect_usage_from_steps(body, usages);
+            }
+            _ => {}
+        }
+    }
 }
 
 /// Builds `main`, `intro_sequence`, `resource_data`, the legacy `engine_data`
@@ -638,14 +819,15 @@ mod tests {
     use c64_assembler::generator::{DasmGenerator, Generator};
     use cbm::disk::{file::FileOps, Disk, D64};
     use std::{
+        cell::Cell,
         fs,
         io::Read,
         path::PathBuf,
         time::{SystemTime, UNIX_EPOCH},
     };
 
-    fn demo_with_frames(count: usize) -> DemoBuilder {
-        let mut demo = DemoBuilder::default();
+    fn demo_with_frames(count: usize) -> EncodedFrames {
+        let mut demo = EncodedFrames::default();
         for _ in 0..count {
             let mut frame = FrameBuilder::default();
             frame.update_text_mode_screen(UpdateTextModeScreen::filled(0x20));
@@ -658,14 +840,14 @@ mod tests {
     /// the resource from its last frame to frame 1 has no safe bridge in either
     /// order. The glyph values must actually encode differently; the encoding is
     /// lossy, so a set of solid or alternating patterns is used.
-    fn demo_with_changing_charset(count: usize) -> DemoBuilder {
+    fn demo_with_changing_charset(count: usize) -> EncodedFrames {
         const GLYPHS: [u64; 4] = [
             0xFFFF_FFFF_FFFF_FFFF,
             0x0000_0000_0000_0000,
             0x0F0F_0F0F_0F0F_0F0F,
             0x3333_3333_3333_3333,
         ];
-        let mut demo = DemoBuilder::default();
+        let mut demo = EncodedFrames::default();
         for index in 0..count {
             let mut frame = FrameBuilder::default();
             frame.update_charmap_u16(UpdateCharsU16Encoded {
@@ -686,10 +868,14 @@ mod tests {
         demo
     }
 
-    fn replay_loop(builder: IntroBuilder, act1: &DemoBuilder, act2: &DemoBuilder) -> Result<IntroBuild, IntroError> {
+    fn replay_loop(
+        builder: IntroBuilder,
+        act1: &EncodedFrames,
+        act2: &EncodedFrames,
+    ) -> Result<IntroBuild, IntroError> {
         builder
-            .resource("act1", act1)
-            .resource("act2", act2)
+            .resource_encoded("act1", act1)
+            .resource_encoded("act2", act2)
             .script(|resources, script| {
                 let act1 = resources.resource("act1")?;
                 let act2 = resources.resource("act2")?;
@@ -704,16 +890,16 @@ mod tests {
             })
     }
 
-    fn facade_build(act1: &DemoBuilder, act2: &DemoBuilder) -> IntroBuild {
+    fn facade_build(act1: &EncodedFrames, act2: &EncodedFrames) -> IntroBuild {
         facade_build_with_debug(act1, act2, false)
     }
 
-    fn facade_build_with_debug(act1: &DemoBuilder, act2: &DemoBuilder, debug: bool) -> IntroBuild {
+    fn facade_build_with_debug(act1: &EncodedFrames, act2: &EncodedFrames, debug: bool) -> IntroBuild {
         let builder = Intro::new("intro_main").drive_ready_refreshes(DEFAULT_DRIVE_READY_REFRESHES);
         let builder = if debug { builder.enable_debug() } else { builder };
         builder
-            .resource("act1", act1)
-            .resource("act2", act2)
+            .resource_encoded("act1", act1)
+            .resource_encoded("act2", act2)
             .script(|resources, script| {
                 let act1 = resources.resource("act1")?;
                 let act2 = resources.resource("act2")?;
@@ -865,7 +1051,7 @@ mod tests {
     #[test]
     fn script_can_place_its_own_loop_around_frame_playback() {
         let build = Intro::new("intro_main")
-            .resource("act1", &demo_with_frames(2))
+            .resource_encoded("act1", &demo_with_frames(2))
             .script(|resources, script| {
                 let act1 = resources.resource("act1")?;
                 script.load(act1);
@@ -889,7 +1075,7 @@ mod tests {
         let demo = demo_with_frames(2);
 
         let nested_load = Intro::new("intro_main")
-            .resource("act1", &demo)
+            .resource_encoded("act1", &demo)
             .script(|resources, script| {
                 let act1 = resources.resource("act1")?;
                 script.repeat_count(2, |body| {
@@ -901,7 +1087,7 @@ mod tests {
         assert!(matches!(nested_load, IntroError::InvalidScript(_)));
 
         let nested_wait = Intro::new("intro_main")
-            .resource("act1", &demo)
+            .resource_encoded("act1", &demo)
             .script(|resources, script| {
                 let act1 = resources.resource("act1")?;
                 script.load(act1);
@@ -914,7 +1100,7 @@ mod tests {
         assert!(matches!(nested_wait, IntroError::InvalidScript(_)));
 
         let nested_repeat = Intro::new("intro_main")
-            .resource("act1", &demo)
+            .resource_encoded("act1", &demo)
             .script(|resources, script| {
                 let act1 = resources.resource("act1")?;
                 script.repeat_count(2, |body| {
@@ -933,7 +1119,7 @@ mod tests {
         let demo = demo_with_frames(1);
 
         let error = Intro::new("intro_main")
-            .resource("act1", &demo)
+            .resource_encoded("act1", &demo)
             .script(|resources, _| {
                 resources.resource("missing")?;
                 Ok(())
@@ -942,7 +1128,7 @@ mod tests {
         assert!(matches!(error, IntroError::UnknownResource(_)));
 
         let error = Intro::new("intro_main")
-            .resource("act1", &demo)
+            .resource_encoded("act1", &demo)
             .frames("act1", 9, 1, 1, vec![1])
             .script(|_, _| Ok(()))
             .unwrap_err();
@@ -1066,6 +1252,101 @@ mod tests {
         ] {
             assert!(!source.contains(forbidden), "builder main still uses {forbidden}");
         }
+    }
+
+    fn temp_frame_dir(tag: &str, frames: &[&str]) -> PathBuf {
+        let nanos = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+        let path = std::env::temp_dir().join(format!("c64-intro-frames-{tag}-{}-{nanos}", std::process::id()));
+        fs::create_dir_all(&path).unwrap();
+        for frame in frames {
+            fs::write(path.join(frame), []).unwrap();
+        }
+        path
+    }
+
+    #[test]
+    fn resource_paths_are_validated_before_the_script_runs() {
+        let ran = Cell::new(false);
+        let missing = std::env::temp_dir().join("c64-intro-resource-does-not-exist");
+        let _ = fs::remove_dir_all(&missing);
+        let error = Intro::new("intro_main")
+            .resource("act1", &missing)
+            .script(|_, _| {
+                ran.set(true);
+                Ok(())
+            })
+            .unwrap_err();
+
+        assert!(matches!(error, IntroError::RenderResource(_)));
+        assert!(!ran.get());
+    }
+
+    #[test]
+    fn resource_paths_supply_frame_counts_before_encoding() {
+        let path = temp_frame_dir("counts", &["0001.png", "0002.png"]);
+        let mut observed_frames = None;
+        let error = Intro::new("intro_main")
+            .resource("act1", &path)
+            .script(|resources, _| {
+                observed_frames = Some(resources.resource("act1")?.frames());
+                Err(IntroError::InvalidScript("stop before encoding".to_string()))
+            })
+            .unwrap_err();
+
+        assert!(matches!(error, IntroError::InvalidScript(_)));
+        assert_eq!(observed_frames, Some(2));
+
+        let error = Intro::new("intro_main")
+            .resource("act1", &path)
+            .script(|resources, script| {
+                let act1 = resources.resource("act1")?;
+                script.play_range(act1, 0, 3);
+                Ok(())
+            })
+            .unwrap_err();
+        assert!(matches!(error, IntroError::InvalidScript(_)));
+
+        fs::remove_dir_all(path).unwrap();
+    }
+
+    #[test]
+    fn script_usage_records_play_ranges_in_order() {
+        let sequence = Sequence {
+            name: "usage".to_string(),
+            steps: vec![
+                SequenceStep::PlayFrames {
+                    resource: 0,
+                    offset: 0,
+                    count: 2,
+                    entry: EntryMode::Sequential,
+                },
+                SequenceStep::RepeatCount {
+                    count: 3,
+                    prelude: vec![SequenceStep::PlayFrames {
+                        resource: 1,
+                        offset: 0,
+                        count: 1,
+                        entry: EntryMode::Sequential,
+                    }],
+                    body: vec![SequenceStep::PlayFrames {
+                        resource: 0,
+                        offset: 1,
+                        count: 1,
+                        entry: EntryMode::Sequential,
+                    }],
+                },
+            ],
+        };
+
+        let usages = collect_resource_usages(&sequence, 2);
+        assert_eq!(
+            usages[0].plays,
+            vec![
+                PlaybackRange { offset: 0, count: 2 },
+                PlaybackRange { offset: 1, count: 1 },
+            ]
+        );
+        assert_eq!(usages[1].plays, vec![PlaybackRange { offset: 0, count: 1 }]);
     }
 
     #[test]

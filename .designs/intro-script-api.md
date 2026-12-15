@@ -49,8 +49,9 @@ impl Intro {
 impl IntroBuilder {
     pub fn drive_ready_refreshes(self, refreshes: u8) -> Self;
 
-    // One call per encoded frame resource; maps to add_demo_resources.
-    pub fn resource(self, name: impl Into<String>, demo: &DemoBuilder) -> Self;
+    // One call per rendered frame directory, e.g. "resources/render/001/".
+    // Encoding happens after the script is known.
+    pub fn resource(self, name: impl Into<String>, path: impl AsRef<Path>) -> Self;
 
     // Explicit resource definitions for non-demo data.
     pub fn frames(
@@ -125,17 +126,13 @@ The user file should look roughly like this:
 
 ```rust
 use c64_encoder::intro::{Condition, Intro, IntroError};
-use cube_encoder::encode_act_demo;
 use std::path::Path;
 
 fn main() -> Result<(), IntroError> {
-    let act1 = encode_act_demo(1, 100);
-    let act2 = encode_act_demo(2, 100);
-
     let intro = Intro::new("intro_main")
         .drive_ready_refreshes(20)
-        .resource("act1", &act1.demo)
-        .resource("act2", &act2.demo)
+        .resource("act1", "resources/render/001/")
+        .resource("act2", "resources/render/002/")
         .script(|resources, script| {
             let act1 = resources.resource("act1")?;
             let act2 = resources.resource("act2")?;
@@ -183,7 +180,7 @@ Loop placement stays in the same script closure. Counted and condition loops are
 
 | Current user-visible concern | Hidden by façade |
 |---|---|
-| `MasterPlanner::with_defaults`, `add_demo_resource`, `build` | `.resource(...)` and `script()` |
+| `MasterPlanner::with_defaults`, `add_encoded_frames`, `build` | `.resource(...)` and `script()` |
 | `MasterPlannerConfig`, regions, slot count/size, interleave | defaults; `.planner_config(...)` only if needed |
 | `ResourceId = u8`, `plan.id(name)`, numeric literals | opaque `FrameResource`/`Blob` handles |
 | `plan.frames(name)` | `FrameResource` carries its hidden frame count |

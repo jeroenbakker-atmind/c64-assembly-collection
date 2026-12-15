@@ -4,11 +4,11 @@ use crate::encoder::Encoder;
 use super::frame::FrameBuilder;
 
 #[derive(Debug, Default, Clone)]
-pub struct DemoBuilder {
+pub struct EncodedFrames {
     pub frames: Vec<FrameBuilder>,
 }
 
-impl DemoBuilder {
+impl EncodedFrames {
     pub fn frame(&mut self, frame: FrameBuilder) -> &mut Self {
         self.frames.push(frame);
         self
@@ -22,7 +22,7 @@ impl DemoBuilder {
     }
 }
 
-impl Encoder for DemoBuilder {
+impl Encoder for EncodedFrames {
     fn byte_size(&self) -> usize {
         self.frames.iter().map(FrameBuilder::byte_size).sum::<usize>() + size_of::<u16>()
     }

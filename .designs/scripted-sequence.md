@@ -53,7 +53,7 @@ Terminology used below:
 - Wiring the real music driver. `MUSIC_POSITION_ADDR` remains a placeholder input for now; Phase 6 emits the condition-loop shape but does not claim a music source.
 - A bytecode script interpreter. Earlier versions of this design had one; it is intentionally removed as unnecessary complexity.
 - A hand-maintained intro assembly file for the sequence. Rust is the authoring layer and generates the assembly from the same plan that emits the resource table.
-- Changing the frame-command format (`DemoBuilder` / `FrameBuilder` / `Command`).
+- Changing the frame-command format (`EncodedFrames` / `FrameBuilder` / `Command`).
 - Changing block compression, charset strategy, or the 4-refresh-per-frame pacing from `.designs/refresh-rate.md`.
 - Huffman/runtime decompression from `.designs/ideas.md`.
 
@@ -102,11 +102,11 @@ Problems:
 4. The literal in `intro.rs` is a stale 100-frame/11,624-byte baseline; `.designs/streaming.md` already uses newer 200-frame measurements (12,361 B total).
 5. The application is still named `"Engine"`, showing that the intro is a copy/adaptation of the engine application.
 
-Phase 3 removed this literal. `intro.rs` now calls the `cube-encoder` crate to encode both rendered acts, plans their disk resources, and emits a Rust-authored 6502 sequence plus the generated `resource_table`.
+Phase 3 removed this literal. `intro.rs` now uses the shared render-resource encoder in `c64-encoder` to encode both rendered acts after the script is known, plans their disk resources, and emits a Rust-authored 6502 sequence plus the generated `resource_table`.
 
 ### 2.2 Existing stream format (unchanged)
 
-`DemoBuilder` (`src/c64-encoder/src/builder/demo.rs`) emits:
+`EncodedFrames` (`src/c64-encoder/src/builder/frames.rs`) emits:
 
 ```text
 u16 frame_count
@@ -126,7 +126,7 @@ Disk frame resources contain only frame records, not the global `frame_count` he
 The loader/timing operations are not frame content. If they were added to `Command`:
 
 - `evaluate()` would need to understand them or debug rendering would panic.
-- `DemoBuilder` frame sizes would include timing, disturbing strategy selection.
+- `EncodedFrames` frame sizes would include timing, disturbing strategy selection.
 - A frame would gain multiple entry points, exactly the complication noted in `.designs/ideas.md`.
 - The same frame stream could not be replayed from different buffers with different timing.
 
@@ -138,7 +138,7 @@ Therefore control remains in emitted PRG assembly, authored by Rust. The existin
 
 ```mermaid
 flowchart LR
-    A[cube-encoder crate / animation encoder] --> B[DemoBuilder<br/>frame records]
+    A[c64-encoder render_resource / animation encoder] --> B[EncodedFrames<br/>frame records]
     B --> C[ResourceBuilder<br/>named encoded disk resources]
     C --> D[MasterPlanner<br/>sector + slot + timing plan]
     D --> E[Resource table + constants]
@@ -424,7 +424,7 @@ The conditional body still obeys the single-job loader rule: it may contain `Loa
 
 A resource is identified by a numeric `ResourceId` and a build-time `name`. The name is used for generated constants, DASM labels/comments, reports, and error messages. It is **not** stored in the PRG resource table. There is no `ResourceKind` tag in memory.
 
-Frame resources are the resources produced from `DemoBuilder` frame records; they carry a `FrameRange` so the planner and report know which frames they hold. Non-frame payloads, such as music, are added as named byte blobs with no frame range. The emitter and sequence decide what to do with a resource; the loader only needs its physical range and destination.
+Frame resources are the resources produced from `EncodedFrames` frame records; they carry a `FrameRange` so the planner and report know which frames they hold. Non-frame payloads, such as music, are added as named byte blobs with no frame range. The emitter and sequence decide what to do with a resource; the loader only needs its physical range and destination.
 
 Examples:
 
@@ -903,7 +903,7 @@ pub struct MasterPlannerConfig {
 
 Algorithm:
 
-1. **Input**: one or more `DemoBuilder`s (act 1, act 2) plus named byte blobs such as encoded music.
+1. **Input**: one or more `EncodedFrames`s (act 1, act 2) plus named byte blobs such as encoded music.
 2. **Frame records**: compute each `FrameBuilder::byte_size()` and keep the original bytes. Do not parse the global frame count; frame resources contain only frame records.
 3. **Resource splitting**: walk frames in playback order. Close a frame resource before adding a frame that would exceed `slot_size`. Force a close at act boundaries. Assign stable `ResourceId`s in creation order and derive each `name` from act/range (for example `act1_p0`). Assert `frame_count <= u16::MAX`.
 4. **Frame placement**: `ResourcePlan::allocate_slots` walks the finished sequence and assigns enough consecutive slots for each `Load`/`StreamPart`. All slots stay live until their resource's explicit `Recycle`, then return to the free pool; destination is `frame_region.base + first_slot * slot_size`. Playing, reloading, or recycling outside those lifetimes is a build error.
@@ -921,17 +921,13 @@ Intro authors normally use the façade. The lower-level `c64_encoder::sequence` 
 
 ```rust
 use c64_encoder::intro::{Condition, Intro, IntroError};
-use cube_encoder::encode_act_demo;
 use std::path::Path;
 
 fn build_dev_disk() -> Result<(), IntroError> {
-    let act1 = encode_act_demo(1, 100);
-    let act2 = encode_act_demo(2, 100);
-
     Intro::new("intro_main")
         .drive_ready_refreshes(20)
-        .resource("act1", &act1.demo)
-        .resource("act2", &act2.demo)
+        .resource("act1", "resources/render/001/")
+        .resource("act2", "resources/render/002/")
         .script(|resources, script| {
             let act1 = resources.resource("act1")?;
             let act2 = resources.resource("act2")?;
@@ -1162,7 +1158,7 @@ New tests:
 3. Confirm only one IRQ loader job is active at a time; because Rust validation rejects unbalanced sequences, no runtime guard is exercised.
 4. Confirm frame resources load into `$4000..$9FFF` and music into `$A000..$BFFF` with ROM banked out.
 5. Once condition loops are enabled, verify “until disk turned” exits after spin-up and “until music before” exits at the expected music tick.
-6. Capture debug frames from scripted playback and compare against `evaluate()` output from the original `DemoBuilder` bytes.
+6. Capture debug frames from scripted playback and compare against `evaluate()` output from the original `EncodedFrames` bytes.
 7. Measure effective fps: expect 12.5 fps when loads are ready; expect holding (no extra refreshes) when a load is late.
 8. Repeat on PAL and NTSC VIC settings.
 9. On real 1541, tune interleave using the report; regenerate ranges if the value changes.
@@ -1188,7 +1184,7 @@ New tests:
 
 ### Phase 1 — Rust model, planner, and sequence emitter
 - [x] Add `src/c64-encoder/src/sequence/{model,resources,plan,emit,report}.rs`.
-- [x] Expose frame record sizes from `DemoBuilder`/`FrameBuilder` without parsing payloads.
+- [x] Expose frame record sizes from `EncodedFrames`/`FrameBuilder` without parsing payloads.
 - [x] Implement resource splitting, six-slot frame placement, music region validation, sectorization, geometry cursor, and `LoadRange` derivation.
 - [x] Implement the `Sequence` AST, `SequenceEmitter`, and build-time single-job validation with no runtime latch.
 - [x] Generate resource-table bytes and named constants.
@@ -1204,7 +1200,7 @@ New tests:
 - [x] Add CPU-level and structural tests.
 
 ### Phase 3 — builder integration
-- [x] Remove the embedded stream literal from `intro.rs`; the renderer/encoder moved to the `cube-encoder` crate.
+- [x] Remove the embedded stream literal from `intro.rs`; the renderer/encoder now lives in `c64-encoder::render_resource`.
 - [x] Emit the assembly control sequence with the requested load/wait/play ordering.
 - [x] Generate `resource_table` and constants into the intro application.
 - [x] Make the intro `main` module call the emitted sequence; the sequence’s `Init`/`End` steps call engine/loader/condition setup and teardown.

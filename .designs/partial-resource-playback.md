@@ -302,7 +302,7 @@ Any of the following produce a `PlanError` when an opaque resource is involved:
 - `offset > 0` (a byte offset cannot be derived),
 - a transition entering or leaving the resource (states are unavailable).
 
-Production intro resources are always structured (`add_demo_resource`) or
+Production intro resources are always structured (`add_encoded_frames`) or
 parseable explicit frames, so they always have a layout.
 
 ---
@@ -979,11 +979,11 @@ impl MasterPlanner {
     ) -> Result<ResourceId, PlanError>;
 
     /// Register a structured demo. Always produces a `FrameLayout`.
-    pub fn add_demo_resource(
+    pub fn add_encoded_frames(
         &mut self,
         act: u32,
         name: &str,
-        demo: &DemoBuilder,
+        demo: &EncodedFrames,
     ) -> Result<ResourceId, PlanError>;
 
     /// Used by `IntroBuilder` to build resource handles before the script.
@@ -1000,7 +1000,7 @@ Registration:
 - validates every record fits `slot_size`,
 - keeps the existing provisional slot/dest calculation for reports.
 
-`add_demo_resource` builds `records` from
+`add_encoded_frames` builds `records` from
 `demo.frames[i].frame_record_bytes()` and evaluates them; it no longer goes
 through `add_frame_resource`.
 
@@ -1099,7 +1099,7 @@ dedicated `ResourceLookupError` in `plan.rs` and have `emit.rs` map it into
 ```rust
 let mut planner = ...;
 for (act, (name, demo)) in frame_resources.iter().enumerate() {
-    planner.add_demo_resource(act as u32 + 1, name, demo)?;
+    planner.add_encoded_frames(act as u32 + 1, name, demo)?;
 }
 for frame in frames {
     planner.add_frame_resource(frame.name, frame.act, frame.first, frame.last, frame.bytes)?;
@@ -1733,7 +1733,7 @@ existing tests meaningful.
 - Change `DiskResource` to carry `frame_source: Option<FrameSource>`.
 - Registration parses records, computes `frame_offsets`, evaluates `states`, and
   keeps the opaque fallback.
-- `add_demo_resource` builds a structured source directly.
+- `add_encoded_frames` builds a structured source directly.
 - Done when native offsets are correct for a multi-frame resource and
   `play_range(..., o, ...)` can resolve `frame_offsets[o]`.
 
@@ -2001,8 +2001,8 @@ Use this list when reviewing the implementation.
 These are the places where the implementation intentionally differs from the
 sketch above, or where the code is more specific than the design.
 
-- **`add_demo_resource` still goes through `add_frame_resource`.**
-  `DemoBuilder` frames are concatenated into one payload as
+- **`add_encoded_frames` still goes through `add_frame_resource`.**
+  `EncodedFrames` frames are concatenated into one payload as
   `FrameBuilder::frame_record_bytes()` and then parsed by the same registration
   path as every other frame resource. This keeps one definition of frame-offset
   and state computation and makes opaque fallback uniform. The design's

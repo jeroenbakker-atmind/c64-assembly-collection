@@ -1,6 +1,6 @@
 use std::collections::{HashMap, HashSet};
 
-use c64_encoder::{builder::demo::DemoBuilder, charmap::encoding::encode_char, command::Command};
+use c64_encoder::{builder::frames::EncodedFrames, charmap::encoding::encode_char, command::Command};
 
 /// Charset-upload churn in one act's final stream.
 #[derive(Debug, Clone, Default)]
@@ -22,7 +22,7 @@ impl CharRedundancyStats {
     ///
     /// The comparison is on the encoded 16-bit glyph value, because that is what is actually
     /// written to charset memory. The decoder starts with an all-zero charset.
-    pub fn scan(demo: &DemoBuilder) -> Self {
+    pub fn scan(demo: &EncodedFrames) -> Self {
         let mut stats = Self::default();
         let mut charset = [0_u16; 256];
         let mut resident = HashMap::<u16, HashSet<usize>>::new();

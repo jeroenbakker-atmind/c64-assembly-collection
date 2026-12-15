@@ -5,4 +5,5 @@ pub mod command;
 pub mod encoder;
 pub mod evaluator;
 pub mod intro;
+pub mod render_resource;
 pub mod sequence;
