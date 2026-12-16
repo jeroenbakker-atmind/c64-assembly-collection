@@ -1,5 +1,5 @@
 use std::{
-    collections::HashMap,
+    collections::{BTreeMap, HashMap},
     error, fmt, fs, io,
     path::{Path, PathBuf},
 };
@@ -23,7 +23,7 @@ use crate::{
         Command,
     },
     encoder::{
-        transition::{choose_best_charset_update, choose_best_text_mode_update},
+        transition::{charset_delta_cost_for_changed_slots, choose_best_charset_update, choose_best_text_mode_update},
         Encoder,
     },
     evaluator::state::TextScreen,
@@ -318,168 +318,441 @@ impl Strategy {
     }
 }
 
-fn build_frames_initial(images: &ImageSequence<BitCharImage>) -> Vec<FrameBuilder> {
-    let mut result = Vec::<FrameBuilder>::new();
+/// A glyph that stays resident in one charset slot for a contiguous span of frames.
+#[derive(Debug, Clone, Copy)]
+struct GlyphSegment {
+    glyph: BitEncodedChar,
+    start_frame: usize,
+    last_use_frame: usize,
+}
 
-    // Usages contains per encoded char which frames is using it. The list of frames is in sequential order.
-    let mut usages = HashMap::<BitEncodedChar, Vec<usize>>::new();
+fn build_frames_initial(images: &ImageSequence<BitCharImage>) -> Vec<FrameBuilder> {
+    if images.len() == 0 {
+        return Vec::new();
+    }
+
+    let frame_count = images.len();
+    let mut usages = BTreeMap::<BitEncodedChar, Vec<usize>>::new();
+    let mut frame_glyphs = Vec::<Vec<BitEncodedChar>>::with_capacity(frame_count);
     for (index, image) in images.iter().enumerate() {
         let frame = index + 1;
-        let image_uniques = image.all_unique_chars();
-        for bit_char in &image_uniques {
-            usages.entry(*bit_char).or_default().push(frame);
+        let mut unique = image.all_unique_chars().into_iter().collect::<Vec<_>>();
+        unique.sort_unstable();
+        for glyph in &unique {
+            usages.entry(*glyph).or_default().push(frame);
         }
+        frame_glyphs.push(unique);
     }
 
-    // Order the usages based on the number of frames a char covers.
-    // pop the last (most frames) and find a location where it fits
-    // Always add a leading and trailing frame to guarantee repeating zones.
-    // continue until the usage list is empty. fail when more then 256 locations are needed.
-    let mut usage_keys = usages.keys().map(|key| *key).collect::<Vec<BitEncodedChar>>();
-    // Sort by usage count and then by character bits to make the generated data deterministic.
-    usage_keys.sort_by_key(|key| (usages[key].len(), *key));
-    let max_frame = images.len() + 1;
-    let mut inner_result = Vec::<Vec<Option<BitEncodedChar>>>::default();
-    // Per frame, the character slot that holds each glyph. This is the slot the screen must
-    // reference; other slots may hold the same bits because of the dilation below.
-    let mut slots_per_frame = vec![HashMap::<BitEncodedChar, u8>::new(); max_frame];
-    while let Some(key) = usage_keys.pop() {
-        let mut location = None;
-        // improvement could be to do it per range of frames instead of a collection of frames.
-        // This will find gabs and reduce the number of needed chars. Although keeping the possible repeating frames working requires the first and last frames to use the same loc. Perhaps we can do this as a post-process.
-        let frames = &usages[&key];
-        for (loc, frame_slots) in inner_result.iter().enumerate() {
-            let mut loc_possible = true;
-            for frame in frames {
-                // A slot can only hold one glyph per frame.
-                if matches!(frame_slots.get(*frame), Some(Some(_bit_char))) {
-                    loc_possible = false;
-                    break;
-                }
-                // After the last frame of a run the glyph is still displayed until the next
-                // frame is written. Reserve that frame as well, so the slot cannot be reused
-                // by another glyph while the old glyph is still visible.
-                if is_usage_run_end(frames, *frame) && matches!(frame_slots.get(frame + 1), Some(Some(_bit_char))) {
-                    loc_possible = false;
-                    break;
-                }
-            }
-            if loc_possible {
-                location = Some(loc);
-                break;
-            }
-        }
+    // Start with the glyphs that appear first. Filling all slots at frame 1 keeps the
+    // initial upload a single full-range update and guarantees those glyphs are resident
+    // before any slot needs to be evicted.
+    let mut initial_glyphs = usages
+        .iter()
+        .map(|(glyph, frames)| (frames[0], *glyph))
+        .collect::<Vec<_>>();
+    initial_glyphs.sort_unstable();
+    let slot_count = initial_glyphs.len().min(256);
+    initial_glyphs.truncate(slot_count);
 
-        let location = if let Some(location) = location {
-            location
+    let next_use = |glyph: BitEncodedChar, after_frame: usize| -> usize {
+        usages[&glyph]
+            .iter()
+            .copied()
+            .find(|frame| *frame > after_frame)
+            .unwrap_or(usize::MAX)
+    };
+
+    // First pass: run Belady's offline cache policy to determine the minimal set of glyph
+    // residency segments needed by the animation. A segment starts when a missing glyph is
+    // loaded and lasts until its last use before the next eviction (plus the visibility guard
+    // frame, applied when assigning slots below).
+    let mut segments = Vec::<GlyphSegment>::new();
+    let mut current_segment = HashMap::<BitEncodedChar, usize>::with_capacity(slot_count);
+    let mut slots = vec![None::<BitEncodedChar>; slot_count];
+    let mut glyph_slots = HashMap::<BitEncodedChar, u8>::with_capacity(slot_count);
+    for (slot, (_, glyph)) in initial_glyphs.into_iter().enumerate() {
+        slots[slot] = Some(glyph);
+        glyph_slots.insert(glyph, slot as u8);
+        let segment = segments.len();
+        segments.push(GlyphSegment {
+            glyph,
+            start_frame: 1,
+            last_use_frame: 0,
+        });
+        current_segment.insert(glyph, segment);
+    }
+
+    for frame_index in 0..frame_count {
+        let frame = frame_index + 1;
+        let needed = &frame_glyphs[frame_index];
+        let previous_needed = if frame_index == 0 {
+            &[][..]
         } else {
-            inner_result.push(vec![None; max_frame]);
-            inner_result.len() - 1
+            &frame_glyphs[frame_index - 1]
         };
-        for frame in frames {
-            inner_result[location][*frame] = Some(key);
-            slots_per_frame[*frame].insert(key, location as u8);
-            if is_usage_run_end(frames, *frame) {
-                if let Some(guard) = inner_result[location].get_mut(frame + 1) {
-                    if guard.is_none() {
-                        *guard = Some(key);
+
+        let missing = needed
+            .iter()
+            .copied()
+            .filter(|glyph| !glyph_slots.contains_key(glyph))
+            .collect::<Vec<_>>();
+        for glyph in missing {
+            let slot = if let Some((slot, _)) = slots.iter().enumerate().find(|(_, slot)| slot.is_none()) {
+                slot
+            } else {
+                // While screen `frame - 1` is visible, its slots cannot be changed. Also
+                // keep glyphs needed by the frame being built. Evict the remaining glyph
+                // whose next use is farthest away (Belady's offline cache policy).
+                let (slot, victim) = slots
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(slot, resident)| resident.map(|resident| (slot, resident)))
+                    .filter(|(_, resident)| {
+                        previous_needed.binary_search(resident).is_err() && needed.binary_search(resident).is_err()
+                    })
+                    .max_by_key(|(slot, resident)| (next_use(*resident, frame), *resident, *slot))
+                    .expect("no evictable charset slot");
+                glyph_slots.remove(&victim);
+                current_segment.remove(&victim);
+                slot
+            };
+            slots[slot] = Some(glyph);
+            glyph_slots.insert(glyph, slot as u8);
+            let segment = segments.len();
+            segments.push(GlyphSegment {
+                glyph,
+                start_frame: frame,
+                last_use_frame: frame,
+            });
+            current_segment.insert(glyph, segment);
+        }
+
+        for glyph in needed {
+            if let Some(&segment) = current_segment.get(glyph) {
+                segments[segment].last_use_frame = frame;
+            }
+        }
+    }
+
+    // Second pass: color the residency segments into charset slots. Slots are intervals of
+    // time; a segment may reuse a slot only after `last_use_frame + 1` so the previous screen
+    // never references a slot that changes underneath it. At each start frame choose free
+    // slots that minimize the exact indexed/ranged charset command cost, and assign longer
+    // living segments to lower slot indices so future frees stay grouped.
+    let mut starts_by_frame = vec![Vec::<usize>::new(); frame_count + 1];
+    for (segment_id, segment) in segments.iter().enumerate() {
+        starts_by_frame[segment.start_frame].push(segment_id);
+    }
+    for group in &mut starts_by_frame {
+        group.sort_by_key(|segment_id| (segments[*segment_id].last_use_frame, *segment_id));
+    }
+
+    let mut slot_of_segment = vec![0usize; segments.len()];
+    let mut available_at = vec![0usize; slot_count];
+    for frame in 1..=frame_count {
+        let group = &starts_by_frame[frame];
+        if group.is_empty() {
+            continue;
+        }
+        let free = (0..slot_count)
+            .filter(|slot| available_at[*slot] <= frame)
+            .collect::<Vec<_>>();
+        assert!(
+            free.len() >= group.len(),
+            "not enough free charset slots at frame {frame}: free={} needed={}",
+            free.len(),
+            group.len()
+        );
+        let chosen = if frame == 1 {
+            free
+        } else {
+            let mut chosen = Vec::<usize>::with_capacity(group.len());
+            let mut free_left = free;
+            let mut sorted_positions = Vec::<usize>::with_capacity(group.len());
+            for _ in 0..group.len() {
+                if chosen.is_empty() {
+                    let slot = free_left.remove(0);
+                    chosen.push(slot);
+                    sorted_positions.push(slot);
+                } else {
+                    let mut best_index = 0;
+                    let mut best_cost = usize::MAX;
+                    for (index, &candidate) in free_left.iter().enumerate() {
+                        let mut positions = sorted_positions.clone();
+                        positions.push(candidate);
+                        positions.sort_unstable();
+                        let cost = charset_delta_cost_for_changed_slots(&positions);
+                        if cost < best_cost {
+                            best_cost = cost;
+                            best_index = index;
+                        }
                     }
+                    let slot = free_left.remove(best_index);
+                    chosen.push(slot);
+                    sorted_positions.push(slot);
+                    sorted_positions.sort_unstable();
                 }
             }
-        }
-    }
-    assert!(
-        inner_result.len() <= 256,
-        "More characters needed for (animation vs algorithm): needed={}",
-        inner_result.len()
-    );
-
-    // dilate the results.
-    // Ensures all slots are filled, and ensures the first slot is not filled.
-    for location in inner_result.iter_mut() {
-        let mut current_bit_char = location.iter().find(|f| f.is_some()).unwrap().unwrap();
-        for slot in location.iter_mut() {
-            if let Some(new_bit_char) = slot {
-                current_bit_char = *new_bit_char;
-            } else {
-                *slot = Some(current_bit_char);
-            }
-        }
-        location[0] = None;
-    }
-
-    // Translate the result to a charmap per frame. Frame zero is filled with zeros to make it easier to detect changes.
-    let mut charmap_per_frame = vec![vec![0; inner_result.len()]; images.len() + 1];
-    for (index, location) in inner_result.iter().enumerate() {
-        for (frame_index, bit_char) in location.iter().enumerate() {
-            charmap_per_frame[frame_index][index] = bit_char.unwrap_or_default();
+            chosen.sort_unstable();
+            chosen
+        };
+        for (index, &segment_id) in group.iter().enumerate() {
+            let slot = chosen[index];
+            slot_of_segment[segment_id] = slot;
+            available_at[slot] = segments[segment_id].last_use_frame + 2;
         }
     }
 
-    // Extract the changes in the char map per frame.
-    for frame in 1..=images.len() {
-        let from_charset = &charmap_per_frame[frame - 1];
-        let to_charset = &charmap_per_frame[frame];
-        let (best_charmap_commands, _best_charmap_size) =
-            choose_best_charset_update(&from_charset, &to_charset, frame != 1, false);
+    // Reconstruct the charset contents. Slots keep their previous glyph until a new segment
+    // starts in that slot, matching the actual C64 memory state and making delta encoding
+    // perform only the uploads that the slot assignment requires.
+    let mut charmap_per_frame = Vec::<Vec<u64>>::with_capacity(frame_count);
+    let mut current_charset = vec![0_u64; slot_count];
+    for frame in 1..=frame_count {
+        for &segment_id in &starts_by_frame[frame] {
+            current_charset[slot_of_segment[segment_id]] = segments[segment_id].glyph;
+        }
+        charmap_per_frame.push(current_charset.clone());
+    }
 
+    let changed_logical_slots = (1..frame_count)
+        .map(|frame_index| {
+            (0..slot_count)
+                .filter(|slot| charmap_per_frame[frame_index - 1][*slot] != charmap_per_frame[frame_index][*slot])
+                .collect::<Vec<_>>()
+        })
+        .collect::<Vec<_>>();
+    let logical_to_physical = optimize_charset_slot_order(&changed_logical_slots, slot_count);
+
+    let mut glyph_logical_slot = HashMap::<BitEncodedChar, u8>::with_capacity(slot_count);
+    let mut screen_per_frame = Vec::<UpdateTextModeScreen>::with_capacity(frame_count);
+    for frame in 1..=frame_count {
+        for &segment_id in &starts_by_frame[frame] {
+            glyph_logical_slot.insert(segments[segment_id].glyph, slot_of_segment[segment_id] as u8);
+        }
+        let image = &images[frame - 1];
+        let mut screen = UpdateTextModeScreen::default();
+        for (offset, glyph) in image.chars.iter().enumerate() {
+            screen.chars[offset] = *glyph_logical_slot
+                .get(glyph)
+                .unwrap_or_else(|| panic!("no character slot assigned for glyph {glyph:016X}"));
+        }
+        screen_per_frame.push(screen);
+    }
+
+    for charmap in &mut charmap_per_frame {
+        let mut physical = vec![0_u64; slot_count];
+        for (logical, data) in charmap.iter().enumerate() {
+            physical[logical_to_physical[logical] as usize] = *data;
+        }
+        *charmap = physical;
+    }
+    for screen in &mut screen_per_frame {
+        for screen_char in &mut screen.chars {
+            *screen_char = logical_to_physical[*screen_char as usize];
+        }
+    }
+
+    let mut result = Vec::with_capacity(frame_count);
+    for frame_index in 0..frame_count {
+        let frame = frame_index + 1;
+        let to_charset = &charmap_per_frame[frame_index];
         let mut demo_frame = FrameBuilder::default();
         if frame == 1 {
             demo_frame.push(Command::SetPalette4(SetPalette4 {
                 palette: [Color::Black, Color::White, Color::DarkGrey, Color::Grey],
             }));
-        }
-        demo_frame.extend(&best_charmap_commands);
-
-        let image = &images[frame - 1];
-        let text_mode_screen: UpdateTextModeScreen = create_text_mode_screen_from_slots(image, &slots_per_frame[frame]);
-        let previous_text_mode_screen = if frame > 1 {
-            let previous_image = &images[frame - 2];
-            create_text_mode_screen_from_slots(previous_image, &slots_per_frame[frame - 1])
+            let from_charset = vec![0_u64; to_charset.len()];
+            let (commands, _) = choose_best_charset_update(&from_charset, to_charset, false, false);
+            demo_frame.extend(&commands);
         } else {
+            let from_charset = &charmap_per_frame[frame_index - 1];
+            let (commands, _) = choose_best_charset_update(from_charset, to_charset, true, false);
+            demo_frame.extend(&commands);
+        }
+
+        let previous_screen = if frame_index == 0 {
             // TODO: find most used char in text_mode_screen.
             UpdateTextModeScreen::filled(0xFF)
+        } else {
+            screen_per_frame[frame_index - 1].clone()
         };
 
         // Character updates are applied while the previous frame is still visible. A slot that
         // is on screen at that moment must not change, or the animation shows a mix of old and
         // new glyphs.
-        debug_assert!(
-            from_charset
-                .iter()
-                .zip(to_charset.iter())
-                .enumerate()
-                .all(|(slot, (from, to))| from == to || !previous_text_mode_screen.chars.contains(&(slot as u8))),
-            "frame {frame} updates a character slot that is still visible in the previous frame"
-        );
+        if frame_index > 0 {
+            let from_charset = &charmap_per_frame[frame_index - 1];
+            debug_assert!(
+                from_charset
+                    .iter()
+                    .zip(to_charset.iter())
+                    .enumerate()
+                    .all(|(slot, (from, to))| from == to || !previous_screen.chars.contains(&(slot as u8))),
+                "frame {frame} updates a character slot that is still visible in the previous frame"
+            );
+        }
 
         // Do not clear the text screen: the previous frame is still visible while commands are
         // processed, so a clear would flash the whole screen before the new characters are written.
         // RLE and partial updates only write the cells that actually change.
-        let (commands, _) =
-            choose_best_text_mode_update(&previous_text_mode_screen.chars, &text_mode_screen.chars, true, false);
+        let (commands, _) = choose_best_text_mode_update(
+            &previous_screen.chars,
+            &screen_per_frame[frame_index].chars,
+            true,
+            false,
+        );
         demo_frame.extend(&commands);
         result.push(demo_frame);
     }
     result
 }
 
-/// Returns true when `frame` is the last frame of a run of consecutive frames.
-fn is_usage_run_end(frames: &[usize], frame: usize) -> bool {
-    !frames.contains(&(frame + 1))
-}
-
-fn create_text_mode_screen_from_slots(
-    image: &BitCharImage,
-    slots: &HashMap<BitEncodedChar, u8>,
-) -> UpdateTextModeScreen {
-    let mut text_mode_screen = UpdateTextModeScreen::default();
-    for (index, char_bits) in image.chars.iter().enumerate() {
-        text_mode_screen.chars[index] = *slots
-            .get(char_bits)
-            .unwrap_or_else(|| panic!("no character slot assigned for glyph {char_bits:016X}"))
+fn optimize_charset_slot_order(changed_per_frame: &[Vec<usize>], slot_count: usize) -> Vec<u8> {
+    let frame_sets = changed_per_frame
+        .iter()
+        .filter(|changed| !changed.is_empty())
+        .collect::<Vec<_>>();
+    if frame_sets.is_empty() {
+        return (0..slot_count).map(|slot| slot as u8).collect();
     }
-    text_mode_screen
+
+    let mut logical_at_position = (0..slot_count).collect::<Vec<_>>();
+    let mut position_of_logical = (0..slot_count).collect::<Vec<_>>();
+    let mut slot_frames = vec![Vec::<usize>::new(); slot_count];
+    for (frame_index, changed) in frame_sets.iter().enumerate() {
+        for &slot in changed.iter() {
+            slot_frames[slot].push(frame_index);
+        }
+    }
+
+    let mut buffer = Vec::<usize>::with_capacity(256);
+    let mut frame_costs = frame_sets
+        .iter()
+        .map(|changed| {
+            buffer.clear();
+            buffer.extend(changed.iter().map(|slot| position_of_logical[*slot]));
+            buffer.sort_unstable();
+            charset_delta_cost_for_changed_slots(&buffer)
+        })
+        .collect::<Vec<_>>();
+
+    // Local search over physical slot permutation. Swapping two physical slots only
+    // changes the frames in which either logical slot was updated, so most frame
+    // costs stay valid and each candidate swap is cheap to evaluate.
+    for _pass in 0..256 {
+        let mut best_delta = 0_isize;
+        let mut best_swap = None;
+        for first in 0..slot_count {
+            for second in (first + 1)..slot_count {
+                if slot_frames[first].is_empty() && slot_frames[second].is_empty() {
+                    continue;
+                }
+                let first_frames = &slot_frames[first];
+                let second_frames = &slot_frames[second];
+                let mut first_index = 0;
+                let mut second_index = 0;
+                let mut delta = 0_isize;
+                loop {
+                    let frame_index = match (first_frames.get(first_index), second_frames.get(second_index)) {
+                        (Some(a), Some(b)) => {
+                            if a == b {
+                                second_index += 1;
+                                *a
+                            } else if a < b {
+                                first_index += 1;
+                                *a
+                            } else {
+                                second_index += 1;
+                                *b
+                            }
+                        }
+                        (Some(a), None) => {
+                            first_index += 1;
+                            *a
+                        }
+                        (None, Some(b)) => {
+                            second_index += 1;
+                            *b
+                        }
+                        (None, None) => break,
+                    };
+                    let changed = frame_sets[frame_index];
+                    let old_cost = frame_costs[frame_index];
+                    buffer.clear();
+                    for &slot in changed {
+                        let position = if slot == first {
+                            position_of_logical[second]
+                        } else if slot == second {
+                            position_of_logical[first]
+                        } else {
+                            position_of_logical[slot]
+                        };
+                        buffer.push(position);
+                    }
+                    buffer.sort_unstable();
+                    let new_cost = charset_delta_cost_for_changed_slots(&buffer);
+                    delta += new_cost as isize - old_cost as isize;
+                }
+                if delta < best_delta {
+                    best_delta = delta;
+                    best_swap = Some((first, second));
+                }
+            }
+        }
+
+        let Some((first, second)) = best_swap else {
+            break;
+        };
+        let first_position = position_of_logical[first];
+        let second_position = position_of_logical[second];
+        position_of_logical.swap(first, second);
+        logical_at_position.swap(first_position, second_position);
+
+        let first_frames = &slot_frames[first];
+        let second_frames = &slot_frames[second];
+        let mut first_index = 0;
+        let mut second_index = 0;
+        loop {
+            let frame_index = match (first_frames.get(first_index), second_frames.get(second_index)) {
+                (Some(a), Some(b)) => {
+                    if a == b {
+                        second_index += 1;
+                        *a
+                    } else if a < b {
+                        first_index += 1;
+                        *a
+                    } else {
+                        second_index += 1;
+                        *b
+                    }
+                }
+                (Some(a), None) => {
+                    first_index += 1;
+                    *a
+                }
+                (None, Some(b)) => {
+                    second_index += 1;
+                    *b
+                }
+                (None, None) => break,
+            };
+            let changed = frame_sets[frame_index];
+            buffer.clear();
+            buffer.extend(changed.iter().map(|slot| position_of_logical[*slot]));
+            buffer.sort_unstable();
+            frame_costs[frame_index] = charset_delta_cost_for_changed_slots(&buffer);
+        }
+    }
+
+    logical_at_position
+        .iter()
+        .enumerate()
+        .fold(vec![0_u8; slot_count], |mut result, (position, logical)| {
+            result[*logical] = position as u8;
+            result
+        })
 }
 
 fn build_frames_one_charmap(images: &ImageSequence<BitCharImage>) -> Vec<FrameBuilder> {
