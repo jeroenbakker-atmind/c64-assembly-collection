@@ -674,7 +674,7 @@ fn regular_advance_sector_preserves_the_interleaved_sector_offset() -> Assembler
     cpu.registers.program_counter = PROGRAM_ADDRESS;
     cpu.run();
 
-    assert_eq!(cpu.memory.get_byte(RESULT_SECTOR), 8);
+    assert_eq!(cpu.memory.get_byte(RESULT_SECTOR), 12);
     assert_eq!(cpu.memory.get_byte(RESULT_TRACK), 1);
     assert_eq!(cpu.memory.get_byte(RESULT_MODULUS), 20);
     Ok(())
@@ -719,38 +719,38 @@ fn regular_advance_sector_walks_the_full_mastered_interleave() -> AssemblerResul
     cpu.run();
 
     let expected: [(u8, u8); 32] = [
-        (1, 8),
-        (1, 15),
-        (1, 2),
-        (1, 9),
-        (1, 16),
-        (1, 3),
-        (1, 10),
-        (1, 17),
-        (1, 4),
-        (1, 11),
-        (1, 18),
-        (1, 5),
         (1, 12),
-        (1, 19),
-        (1, 6),
-        (1, 13),
-        (1, 20),
-        (1, 7),
+        (1, 3),
         (1, 14),
+        (1, 5),
+        (1, 16),
+        (1, 7),
+        (1, 18),
+        (1, 9),
+        (1, 20),
+        (1, 11),
+        (1, 2),
+        (1, 13),
+        (1, 4),
+        (1, 15),
+        (1, 6),
+        (1, 17),
+        (1, 8),
+        (1, 19),
+        (1, 10),
         (2, 1),
-        (2, 8),
-        (2, 15),
-        (2, 2),
-        (2, 9),
-        (2, 16),
+        (2, 12),
         (2, 3),
-        (2, 10),
-        (2, 17),
-        (2, 4),
-        (2, 11),
-        (2, 18),
+        (2, 14),
         (2, 5),
+        (2, 16),
+        (2, 7),
+        (2, 18),
+        (2, 9),
+        (2, 20),
+        (2, 11),
+        (2, 2),
+        (2, 13),
     ];
     for (index, (track, sector)) in expected.iter().enumerate() {
         assert_eq!(
@@ -811,8 +811,8 @@ fn regular_init_position_recovers_a_non_zero_starting_sector() -> AssemblerResul
     cpu.registers.program_counter = PROGRAM_ADDRESS;
     cpu.run();
 
-    assert_eq!(cpu.memory.get_byte(RESULT_POSITION), 16);
-    assert_eq!(cpu.memory.get_byte(RESULT_SECTOR), 20);
+    assert_eq!(cpu.memory.get_byte(RESULT_POSITION), 12);
+    assert_eq!(cpu.memory.get_byte(RESULT_SECTOR), 4);
     assert_eq!(cpu.memory.get_byte(RESULT_TRACK), 1);
     Ok(())
 }

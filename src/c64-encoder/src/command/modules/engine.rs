@@ -22,6 +22,12 @@ pub trait EngineBuilder {
 
     /// Install a traced engine with an explicitly selected loader backend.
     fn add_engine_with_loader_debug<B: LoaderBackend>(&mut self) -> &mut Self;
+
+    /// Install the release engine with the regular loader tuned for `interleave`.
+    fn add_engine_with_interleave(&mut self, interleave: u8) -> &mut Self;
+
+    /// Install the traced engine with the regular loader tuned for `interleave`.
+    fn add_engine_with_interleave_debug(&mut self, interleave: u8) -> &mut Self;
 }
 
 pub trait FramePlayBuilder {
@@ -51,17 +57,26 @@ impl EngineBuilder for ApplicationBuilder {
     }
 
     fn add_engine_with_loader<B: LoaderBackend>(&mut self) -> &mut Self {
-        install_engine::<B>(self, false)
+        install_engine::<B>(self, false, crate::DEFAULT_INTERLEAVE)
     }
 
     fn add_engine_with_loader_debug<B: LoaderBackend>(&mut self) -> &mut Self {
-        install_engine::<B>(self, true)
+        install_engine::<B>(self, true, crate::DEFAULT_INTERLEAVE)
+    }
+
+    fn add_engine_with_interleave(&mut self, interleave: u8) -> &mut Self {
+        install_engine::<RegularLoaderBackend>(self, false, interleave)
+    }
+
+    fn add_engine_with_interleave_debug(&mut self, interleave: u8) -> &mut Self {
+        install_engine::<RegularLoaderBackend>(self, true, interleave)
     }
 }
 
 fn install_engine<'a, B: LoaderBackend>(
     builder: &'a mut ApplicationBuilder,
     debug: bool,
+    interleave: u8,
 ) -> &'a mut ApplicationBuilder {
     builder
         .define_address("CURRENT_PTR", 0xFE)
@@ -87,7 +102,7 @@ fn install_engine<'a, B: LoaderBackend>(
         .add_frame_play_addresses()
         .add_resource_addresses()
         .add_loader_addresses()
-        .add_loader_regular_addresses()
+        .add_loader_regular_addresses_with_interleave(interleave)
         .add_bank_addresses()
         .add_condition_addresses()
         .module(Engine::module_with_debug(debug))

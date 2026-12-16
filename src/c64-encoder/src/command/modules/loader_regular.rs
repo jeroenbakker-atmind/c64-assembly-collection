@@ -68,10 +68,19 @@ const IEC_ATN_RELEASE_SETTLE_PHASES: u8 = 40;
 
 pub trait LoaderRegularBuilder {
     fn add_loader_regular_addresses(&mut self) -> &mut Self;
+
+    /// Define the fixed regular-loader addresses with an explicit sector
+    /// interleave. The intro builder uses this so the runtime mapping always
+    /// matches `MasterPlannerConfig::interleave`.
+    fn add_loader_regular_addresses_with_interleave(&mut self, interleave: u8) -> &mut Self;
 }
 
 impl LoaderRegularBuilder for ApplicationBuilder {
     fn add_loader_regular_addresses(&mut self) -> &mut Self {
+        self.add_loader_regular_addresses_with_interleave(crate::DEFAULT_INTERLEAVE)
+    }
+
+    fn add_loader_regular_addresses_with_interleave(&mut self, interleave: u8) -> &mut Self {
         self.define_address("LOADER_IEC_STATE", 0x3E20)
             .define_address("LOADER_IEC_PHASE", 0x3E21)
             .define_address("LOADER_IEC_BIT", 0x3E22)
@@ -91,7 +100,7 @@ impl LoaderRegularBuilder for ApplicationBuilder {
             .define_address("LOADER_IEC_SETTLE", 0x3E32)
             .define_address("LOADER_IEC_POSITION", 0x3E35)
             .define_address("LOADER_IEC_POSITION_SCRATCH", 0x3E36)
-            .define_address("LOADER_INTERLEAVE", 7)
+            .define_address("LOADER_INTERLEAVE", interleave as u16)
             .define_address("CIA2_DATA_PORT", 0xDD00)
             .define_address("CIA2_DATA_DDR", 0xDD02)
             .define_address("CIA2_TIMER_A_LO", 0xDD04)
@@ -115,8 +124,8 @@ impl LoaderRegularBuilder for ApplicationBuilder {
 /// handshake phase for commands and a complete byte handshake for receive data.
 /// The main thread keeps decoding frames and the music hook keeps running while
 /// the transfer is in flight. ATN, EOI, turnaround, and byte handshakes follow
-/// the polarity and LSB-first order of the KERNAL serial routines. Real-drive
-/// timing and the final interleave remain a hardware/VICE tuning pass.
+/// the polarity and LSB-first order of the KERNAL serial routines. The sector
+/// mapping uses the same planner interleave supplied at build time.
 pub struct RegularLoaderBackend {}
 
 impl LoaderBackend for RegularLoaderBackend {

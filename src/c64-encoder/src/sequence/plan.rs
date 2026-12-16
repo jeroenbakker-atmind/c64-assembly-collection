@@ -59,7 +59,7 @@ impl Default for MasterPlannerConfig {
             slot_count: 6,
             slot_size: 0x1000,
             condition_status_base: 0x3E00,
-            interleave: 7,
+            interleave: crate::DEFAULT_INTERLEAVE,
             usable_sector_zero: false,
             throughput_bytes_per_second: 4096,
             sector_fixed_overhead_ms: 8,

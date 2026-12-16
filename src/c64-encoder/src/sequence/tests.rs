@@ -67,8 +67,8 @@ fn resource_table_has_seven_bytes_per_resource() {
 
     assert_eq!(table.len(), 21);
     assert_eq!(&table[0..7], &[1, 1, 16, 0x00, 0x40, 0x00, 0x10]);
-    assert_eq!(&table[7..14], &[1, 13, 8, 0x00, 0x50, 0x00, 0x08]);
-    assert_eq!(&table[14..21], &[2, 9, 24, 0x00, 0xA0, 0x00, 0x18]);
+    assert_eq!(&table[7..14], &[1, 17, 8, 0x00, 0x50, 0x00, 0x08]);
+    assert_eq!(&table[14..21], &[2, 5, 24, 0x00, 0xA0, 0x00, 0x18]);
 }
 
 #[test]

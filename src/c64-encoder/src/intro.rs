@@ -846,9 +846,9 @@ fn build_application(
         .module(resource_module)
         .module(legacy_stream_placeholder);
     let builder = if debug {
-        builder.add_engine_debug()
+        builder.add_engine_with_interleave_debug(plan.config.interleave)
     } else {
-        builder.add_engine()
+        builder.add_engine_with_interleave(plan.config.interleave)
     };
     Ok(builder.build()?)
 }
@@ -1094,6 +1094,29 @@ mod tests {
         assert_eq!(table.len(), build.plan.resources.len() * 7);
         assert_eq!(table[0], 1);
         assert_eq!(table[1], 1);
+    }
+
+    #[test]
+    fn loader_interleave_follows_the_planner_config() {
+        let mut config = MasterPlannerConfig::default();
+        config.interleave = 13;
+        let build = Intro::new("intro_main")
+            .planner_config(config)
+            .blob("data", vec![0; 3000])
+            .script(|resources, script| {
+                let data = resources.blob("data")?;
+                script.load(data);
+                script.wait_loaded();
+                Ok(())
+            })
+            .unwrap();
+
+        assert_eq!(build.plan.ranges[0].sector_count, 12);
+        let locations = build.plan.all_locations().unwrap();
+        assert_eq!((locations[1].track, locations[1].sector), (1, 14));
+
+        let application = build_application(&build.plan, &build.sequence, "intro_main", false).unwrap();
+        assert_eq!(application.address_lookup.get("LOADER_INTERLEAVE"), Some(&13));
     }
 
     #[test]

@@ -892,7 +892,7 @@ pub struct MasterPlannerConfig {
     pub music_region: ResourceRegion,
         // default { base: 0xA000, max_bytes: 0x2000, bank_out: true }
     pub condition_status_base: u16,// default 0x3E00
-    pub interleave: u8,            // default 7
+    pub interleave: u8,            // default 11
     pub usable_sector_zero: bool,  // default false
     pub throughput_bytes_per_second: u32, // default 4096 (streaming.md "realistic target")
     pub sector_fixed_overhead_ms: u16,     // default 8
@@ -977,10 +977,11 @@ Master order rule:
 
 - Tracks are consumed in order `1..=17`, then `19..=35`; track 18 is reserved for DOS directory/BAM.
 - Physical sector 0 is skipped by default. Within a track with `N` sectors, logical index `i` maps to physical sector `1 + ((i * interleave) % (N - 1))`.
-- Default `interleave = 7`. It is coprime with `20`, `18`, `17`, and `16`, so the sequence visits every usable sector exactly once in each zone.
+- Default `interleave = 11`. It is coprime with `20`, `18`, `17`, and `16`, so the sequence visits every usable sector exactly once in each zone.
+- VICE 3.8 true-drive 1541 measurements (PAL, no warp, three runs per stride) on the 65-sector development intro selected `11`, which skips 10 physical sectors on the 20-sector tracks. Median total load time was 72.73 s versus 74.45 s at the previous default `7` and 74.32 s at the next best stride (`29`, 9 mod 20); the other valid 20-sector strides measured 74.50–76.38 s.
 - A resource may cross a track boundary. `LoadRange.start + sector_count` plus the same cursor rule defines the full chain.
 
-If the chosen production loader requires a different interleave or includes sector 0, change `MasterPlannerConfig` and regenerate everything. The assembly sequence never hard-codes the mapping.
+If the chosen production loader requires a different interleave or includes sector 0, change `MasterPlannerConfig::interleave`; the intro build passes the same value to the regular loader via `add_engine_with_interleave`. The assembly sequence never hard-codes the mapping.
 
 ### 9.2 Example with current measurements
 
@@ -1217,7 +1218,7 @@ New tests:
 - [x] Keep the deterministic stub backend available through explicit builder/test selection.
 - [x] Service the regular backend from bounded cooperative `step` calls in refresh slack (raster IRQ remains the only interrupt) so frame playback and music always keep their cadence.
 - [x] Add structural/CPU tests for backend selection, one-job continuity, and overlap of load and frame playback.
-- [ ] Validate real drive timing and tune `interleave` in a later hardware/VICE pass.
+- [x] Validate real drive timing and tune `interleave` in VICE 3.8 true-drive 1541 emulation (no warp); selected `11`.
 - [ ] Add NTSC config if required.
 
 ### Phase 6 — condition loops and follow-ups
@@ -1256,7 +1257,7 @@ New tests:
 2. **`DISK_TURNED` source** — resolved for this phase: the regular loader sets the latch on its first successful sector handshake. A future explicit drive-status protocol may replace that signal.
 3. **Wrap-aware `BEFORE`** — half-range vs monotonic-window comparison for cyclic music positions; deferred until a real music position source exists.
 4. **Loader backend** — resolved for this phase: default to the regular host-side IEC/U1 DOS-sector backend, with a build-time selector so another backend can be installed later. The sequence and resource format stay backend-neutral.
-5. **Interleave** — default `7` is a safe coprime choice; final value must be measured with true drive emulation/real hardware.
+5. **Interleave** — resolved for the current intro: default `11`, selected by VICE true-drive measurements over all coprime 20-sector strides; re-measure if drive timing or track zone distribution changes.
 6. **ROM bank-out coordination** — whether a future music driver expects ROM visible and needs it restored temporarily; no music driver is present now.
 7. **Bootstrap** — the regular backend is expected to load the first resources itself. A KERNAL bootstrap remains a fallback option if cold-start testing shows a problem.
 8. **Act separator** — whether to emit `WaitRefreshes(n)` between acts, and with what `n`.
