@@ -929,8 +929,8 @@ fn build_dev_disk() -> Result<(), IntroError> {
         .resource("act1", "resources/render/001/")
         .resource("act2", "resources/render/002/")
         .script(|resources, script| {
-            let act1 = resources.resource("act1")?;
-            let act2 = resources.resource("act2")?;
+            let act1 = resources.get("act1")?;
+            let act2 = resources.get("act2")?;
 
             script.load(act1);
             script.wait_loaded();

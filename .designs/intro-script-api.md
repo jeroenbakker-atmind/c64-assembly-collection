@@ -28,57 +28,59 @@ Add a new high-level module in `c64-encoder`, e.g. `c64_encoder::intro`. Keep `c
 Core types (conceptual; exact visibility/naming to be finalized during implementation):
 
 ```rust
-pub struct Intro;             // entry point
-pub struct IntroBuilder;      // resources + config + script closure
-pub struct IntroResources;    // name -> opaque handles
-pub struct IntroScript;       // wraps Sequence internally
-pub struct FrameResource;     // Copy; one whole act: hidden ResourceId + frame count
-pub struct Blob;              // Copy; carries hidden ResourceId
-pub struct IntroBuild;        // PRG + plan + reports; private fields
-pub struct IntroConfig;       // defaults hide MasterPlannerConfig
-pub enum IntroError { ... }   // PlanError / EmitError / AssemblerError / io::Error
+pub trait ResourceKey: Clone + Ord + Display {} // blanket impl
+
+pub struct Intro;                 // entry point
+pub struct IntroBuilder<K>;       // keyed resources + config + script closure
+pub struct IntroResources<K>;     // key -> opaque handles
+pub struct IntroScript;           // wraps Sequence internally
+pub struct FrameResource;         // Copy; one whole act: hidden ResourceId + frame count
+pub struct Blob;                  // Copy; carries hidden ResourceId
+pub struct IntroBuild;            // PRG + plan + reports; private fields
+pub struct IntroConfig;           // defaults hide MasterPlannerConfig
+pub enum IntroError { ... }       // PlanError / EmitError / AssemblerError / io::Error
 ```
 
 API shape:
 
 ```rust
 impl Intro {
-    pub fn new(entry_label: impl Into<String>) -> IntroBuilder;
+    pub fn new<K: ResourceKey>(entry_label: impl Into<String>) -> IntroBuilder<K>;
 }
 
-impl IntroBuilder {
+impl<K: ResourceKey> IntroBuilder<K> {
     pub fn drive_ready_refreshes(self, refreshes: u8) -> Self;
 
     // One call per rendered frame directory, e.g. "resources/render/001/".
     // Encoding happens after the script is known.
-    pub fn resource(self, name: impl Into<String>, path: impl AsRef<Path>) -> Self;
+    pub fn resource(self, key: K, path: impl AsRef<Path>) -> Self;
 
     // Explicit resource definitions for non-demo data.
     pub fn frames(
         self,
-        name: impl Into<String>,
+        key: K,
         act: u32,
         first: u16,
         last: u16,
         bytes: Vec<u8>,
     ) -> Self;
-    pub fn blob(self, name: impl Into<String>, bytes: Vec<u8>) -> Self;
+    pub fn blob(self, key: K, bytes: Vec<u8>) -> Self;
 
     // Advanced escape hatch; not used by the example.
     pub fn planner_config(self, config: MasterPlannerConfig) -> Self;
 
     pub fn script<F>(self, script: F) -> Result<IntroBuild, IntroError>
     where
-        F: FnOnce(&IntroResources, &mut IntroScript) -> Result<(), IntroError>;
+        F: FnOnce(&IntroResources<K>, &mut IntroScript) -> Result<(), IntroError>;
 
     // Optional DOS files besides the intro PRG. Defaults to none, matching the
     // current working-tree direction where extra PRGs were removed from package_dev.
     pub fn extra_prg(self, name: impl Into<String>, bytes: Vec<u8>) -> Self;
 }
 
-impl IntroResources {
-    pub fn resource(&self, name: &str) -> Result<FrameResource, IntroError>;
-    pub fn blob(&self, name: &str) -> Result<Blob, IntroError>;
+impl<K: ResourceKey> IntroResources<K> {
+    pub fn get(&self, key: impl Borrow<K>) -> Result<FrameResource, IntroError>;
+    pub fn blob(&self, key: impl Borrow<K>) -> Result<Blob, IntroError>;
 }
 
 impl IntroScript {
@@ -126,16 +128,31 @@ The user file should look roughly like this:
 
 ```rust
 use c64_encoder::intro::{Condition, Intro, IntroError};
-use std::path::Path;
+use std::{fmt, path::Path};
+
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Resource {
+    Act1,
+    Act2,
+}
+
+impl fmt::Display for Resource {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Resource::Act1 => write!(f, "act1"),
+            Resource::Act2 => write!(f, "act2"),
+        }
+    }
+}
 
 fn main() -> Result<(), IntroError> {
     let intro = Intro::new("intro_main")
         .drive_ready_refreshes(20)
-        .resource("act1", "resources/render/001/")
-        .resource("act2", "resources/render/002/")
+        .resource(Resource::Act1, "resources/render/001/")
+        .resource(Resource::Act2, "resources/render/002/")
         .script(|resources, script| {
-            let act1 = resources.resource("act1")?;
-            let act2 = resources.resource("act2")?;
+            let act1 = resources.get(Resource::Act1)?;
+            let act2 = resources.get(Resource::Act2)?;
 
             script.load(act1);
             script.wait_loaded();
@@ -165,7 +182,7 @@ Loop placement stays in the same script closure. Counted and condition loops are
 
 ```rust
 .script(|resources, script| {
-    let loop_resource = resources.resource("act2_loop")?;
+    let loop_resource = resources.get("act2_loop")?;
     script.load(loop_resource);
     script.wait_loaded();
     script.play(loop_resource);
