@@ -4,20 +4,9 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use c64::{
-    image_container::{
-        bit_char::{BitCharImage, BitEncodedChar},
-        image_sequence::ImageSequence,
-    },
-    image_converter::{DitheredText, ImageConverter},
-    image_io::read_png::try_read_png,
-};
-use c64_colors::colors::Color;
-
 use crate::{
     builder::{frame::FrameBuilder, frames::EncodedFrames},
     command::{
-        set_palette4::SetPalette4,
         update_chars::{UpdateChar, UpdateCharsU16Encoded},
         update_text_mode_screen::UpdateTextModeScreen,
         Command,
@@ -27,6 +16,14 @@ use crate::{
         Encoder,
     },
     evaluator::state::TextScreen,
+};
+use c64::{
+    image_container::{
+        bit_char::{BitCharImage, BitEncodedChar},
+        image_sequence::ImageSequence,
+    },
+    image_converter::{DitheredText, ImageConverter},
+    image_io::read_png::try_read_png,
 };
 
 /// One playback request made by the intro script for a frame resource.
@@ -227,9 +224,10 @@ pub struct EncodedRenderResource {
 
 /// Load and encode one rendered frame directory.
 ///
-/// `usage` describes how the intro script plays the resource. Strategy
-/// selection is still resource-local; the argument is the seam for
-/// script-dependent encoding.
+/// The encoded stream contains screen and charset updates only; the intro
+/// script owns the palette. `usage` describes how the intro script plays the
+/// resource. Strategy selection is still resource-local; the argument is the
+/// seam for script-dependent encoding.
 pub fn encode_render_resource(
     resource: &RenderResource,
     _usage: &ResourceUsage,
@@ -436,10 +434,13 @@ fn build_frames_initial(images: &ImageSequence<BitCharImage>) -> Vec<FrameBuilde
     }
 
     // Second pass: color the residency segments into charset slots. Slots are intervals of
-    // time; a segment may reuse a slot only after `last_use_frame + 1` so the previous screen
-    // never references a slot that changes underneath it. At each start frame choose free
-    // slots that minimize the exact indexed/ranged charset command cost, and assign longer
-    // living segments to lower slot indices so future frees stay grouped.
+    // time; a segment ending at frame `last_use_frame` keeps its slot unchanged through the
+    // following transition frame, so the slot becomes available again at
+    // `last_use_frame + 2`. At each start frame, order segments by
+    // `(last_use_frame, segment_id)` so earlier-ending segments are placed first, and choose
+    // free slots that minimize the exact indexed/ranged charset command cost. A later local
+    // search over physical slot permutations aligns frequently co-changing slots to reduce
+    // that cost further.
     let mut starts_by_frame = vec![Vec::<usize>::new(); frame_count + 1];
     for (segment_id, segment) in segments.iter().enumerate() {
         starts_by_frame[segment.start_frame].push(segment_id);
@@ -560,9 +561,6 @@ fn build_frames_initial(images: &ImageSequence<BitCharImage>) -> Vec<FrameBuilde
         let to_charset = &charmap_per_frame[frame_index];
         let mut demo_frame = FrameBuilder::default();
         if frame == 1 {
-            demo_frame.push(Command::SetPalette4(SetPalette4 {
-                palette: [Color::Black, Color::White, Color::DarkGrey, Color::Grey],
-            }));
             let from_charset = vec![0_u64; to_charset.len()];
             let (commands, _) = choose_best_charset_update(&from_charset, to_charset, false, false);
             demo_frame.extend(&commands);
@@ -937,6 +935,40 @@ mod tests {
             Err(RenderResourceError::InvalidFrameName(_))
         ));
         fs::remove_dir_all(bad_name).unwrap();
+    }
+
+    #[test]
+    fn frame_strategies_do_not_emit_palette_commands() {
+        use crate::command::Command;
+
+        let mut first = BitCharImage::new(40, 25);
+        first.chars = vec![0x1111_2222_3333_4444; 1000];
+        let mut second = BitCharImage::new(40, 25);
+        second.chars = first.chars.clone();
+        second.chars[999] = 0x5555_6666_7777_8888;
+        let mut images = ImageSequence::<BitCharImage>::new();
+        images.push(first);
+        images.push(second);
+
+        let strategies = Strategy::all_possible_strategies(&images);
+        assert_eq!(strategies.len(), 3);
+        for strategy in strategies {
+            let frames = strategy.build_frames(&images);
+            assert_eq!(frames.len(), 2);
+            assert!(frames[0].commands.iter().any(|command| matches!(
+                command,
+                Command::UpdateCharsU16Encoded(_) | Command::UpdateCharsRangedU16Encoded(_)
+            )));
+            for frame in frames {
+                for command in frame.commands {
+                    assert!(
+                        !matches!(command, Command::SetPalette4(_) | Command::SetBorderColor(_)),
+                        "{} emitted a palette/border command",
+                        strategy.name()
+                    );
+                }
+            }
+        }
     }
 
     #[test]

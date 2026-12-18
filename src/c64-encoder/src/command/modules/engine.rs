@@ -226,6 +226,33 @@ impl Engine {
             )
             .function(
                 FunctionBuilder::default()
+                    .name("engine__set_palette4")
+                    .doc(&[
+                        "Apply a text-mode palette directly from the script.",
+                        "",
+                        "A = palette[0] (background and border), X = palette[1] (all colour RAM).",
+                        "Palette entries 2 and 3 are unused in text mode.",
+                    ])
+                    .instructions(
+                        InstructionBuilder::default()
+                            .sta_addr("VIC2_BACKGROUND_COLOR")
+                            .sta_addr("VIC2_BORDER_COLOR")
+                            .txa()
+                            .ldy_imm(0x00)
+                            .label("engine__set_palette4__loop")
+                            .sta_addr_y("SCREEN_COLORS_PAGE0")
+                            .sta_addr_y("SCREEN_COLORS_PAGE1")
+                            .sta_addr_y("SCREEN_COLORS_PAGE2")
+                            .sta_addr_y("SCREEN_COLORS_PAGE3")
+                            .iny()
+                            .bne_addr("engine__set_palette4__loop")
+                            .rts()
+                            .build(),
+                    )
+                    .build(),
+            )
+            .function(
+                FunctionBuilder::default()
                     .name("engine__frame__process")
                     .doc(&[
                         "Decode every command in the current frame, then wait for the frame boundary.",

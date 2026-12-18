@@ -850,6 +850,44 @@ fn engine_init_maps_the_custom_charset_in_vic_bank_zero() -> AssemblerResult<()>
 }
 
 #[test]
+fn engine_set_palette_applies_background_border_and_color_ram() -> AssemblerResult<()> {
+    let main = InstructionBuilder::default()
+        .lda_imm(0x0E)
+        .ldx_imm(0x06)
+        .jsr_addr("engine__set_palette4")
+        .raw(&[0xFF])
+        .build();
+    let engine_data = ModuleBuilder::default()
+        .instructions(
+            InstructionBuilder::default()
+                .label("engine_data")
+                .raw(&[0x00, 0x00])
+                .build(),
+        )
+        .build();
+    let application = ApplicationBuilder::default()
+        .include_vic2_defines()
+        .module(ModuleBuilder::default().instructions(main).build())
+        .module(engine_data)
+        .module(resource_table_module())
+        .add_engine_with_loader::<StubLoaderBackend>()
+        .build()?;
+    application.validate()?;
+    let mut cpu = run_program(application)?;
+
+    assert_eq!(cpu.memory.get_byte(0xD020), 0x0E);
+    assert_eq!(cpu.memory.get_byte(0xD021), 0x0E);
+    for address in 0xD800..=0xDBFF {
+        assert_eq!(
+            cpu.memory.get_byte(address),
+            0x06,
+            "color RAM ${address:04X} should receive palette[1]"
+        );
+    }
+    Ok(())
+}
+
+#[test]
 fn regular_loader_stops_and_masks_cia2_timers_instead_of_arming_them() -> AssemblerResult<()> {
     let main = InstructionBuilder::default()
         .jsr_addr("engine__loader__regular__disable_timer")
@@ -1275,6 +1313,7 @@ fn full_runtime_application_has_expected_primitives_without_interpreter_state() 
 
     for label in [
         "engine__init:",
+        "engine__set_palette4:",
         "engine__stream__init:",
         "engine__play_stream:",
         "engine__frame__play_n:",

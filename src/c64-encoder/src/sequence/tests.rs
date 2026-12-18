@@ -219,6 +219,39 @@ fn validation_rejects_loading_inside_a_repeat() {
 }
 
 #[test]
+fn validation_rejects_palette_inside_a_repeat() {
+    let palette = [Color::Black, Color::White, Color::DarkGrey, Color::Grey];
+    let counted = Sequence::new("bad")
+        .init()
+        .repeat_count(2, |body| body.set_palette(palette))
+        .end();
+    assert!(SequenceEmitter::validate(&counted).is_err());
+
+    let until = Sequence::new("bad")
+        .init()
+        .repeat_until(Condition::DiskTurned, |body| body.set_palette(palette))
+        .end();
+    assert!(SequenceEmitter::validate(&until).is_err());
+}
+
+#[test]
+fn palette_step_emits_expected_runtime_call() {
+    let plan = example_plan();
+    let palette = [Color::Black, Color::White, Color::DarkGrey, Color::Grey];
+    let sequence = Sequence::new("palette")
+        .init()
+        .set_palette(palette)
+        .play(plan.id("act1_p0"), 0, 10)
+        .end();
+
+    let text = SequenceEmitter::new(&plan).emit_asm_text(&sequence).unwrap();
+    assert!(text.contains("    lda #$00\n    ldx #$01\n    jsr engine__set_palette4"));
+
+    let instructions = SequenceEmitter::new(&plan).emit(&sequence).unwrap();
+    assert!(jsr_targets(&instructions).contains(&"engine__set_palette4".to_string()));
+}
+
+#[test]
 fn validation_rejects_nested_repeats() {
     let nested_count = Sequence::new("bad")
         .init()
@@ -796,6 +829,30 @@ fn demo_with_slot_zero_glyph(glyph: u64) -> EncodedFrames {
     });
     demo.frame(frame.build());
     demo
+}
+
+#[test]
+fn planning_and_resolution_ignore_palette_steps() {
+    let mut planner = MasterPlanner::with_defaults().unwrap();
+    let id = planner.add_encoded_frames(1, "a", &demo_with_border_colors(3)).unwrap();
+    let palette = [Color::Black, Color::White, Color::DarkGrey, Color::Grey];
+    let mut sequence = Sequence::new("intro")
+        .init()
+        .set_palette(palette)
+        .load(id)
+        .wait_loaded()
+        .play(id, 0, 3)
+        .set_palette([Color::LightBlue, Color::Blue, Color::DarkGrey, Color::Grey])
+        .play(id, 0, 1)
+        .end();
+
+    planner.finalize_resources(&mut sequence).unwrap();
+    let plan = planner.build().unwrap();
+
+    assert_eq!(plan.entries.len(), 1);
+    assert_eq!(plan.entries[0].target, id);
+    assert_eq!(plan.entries[0].target_offset, 0);
+    assert_eq!(plan.entries[0].from, Predecessor::Frame { resource: id, frame: 3 });
 }
 
 #[test]

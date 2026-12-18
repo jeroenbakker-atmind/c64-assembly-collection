@@ -1,3 +1,5 @@
+use c64_colors::colors::Color;
+
 use super::resources::{EntryKey, ResourceId};
 
 /// How a playback site starts inside its resource.
@@ -46,6 +48,13 @@ pub enum SequenceStep {
         entry: EntryMode,
     },
     WaitRefreshes(u8),
+    /// Set the text-mode palette at this script point. Top-level only.
+    ///
+    /// `palette[0]` becomes the background and border colour;
+    /// `palette[1]` becomes the character colour written to colour RAM.
+    /// The last two entries are kept in the four-colour palette model but
+    /// are not displayed by the text-mode renderer.
+    SetPalette([Color; 4]),
     RepeatCount {
         count: u16,
         /// First pass, analysed from the state before the loop.
@@ -126,6 +135,11 @@ impl Sequence {
 
     pub fn wait_refreshes(mut self, refreshes: u8) -> Self {
         self.steps.push(SequenceStep::WaitRefreshes(refreshes));
+        self
+    }
+
+    pub fn set_palette(mut self, palette: [Color; 4]) -> Self {
+        self.steps.push(SequenceStep::SetPalette(palette));
         self
     }
 

@@ -27,7 +27,9 @@ impl State {
 /// `states[0]` of a resource is the decoder's boot state: blank screen, the
 /// `CharSet::default()` placeholder glyphs, and no palette/border writes.
 /// Resources that are transition targets should establish their full charset
-/// and palette in frame 1 so later states are complete.
+/// and screen in frame 1 so later states are complete. Palette and border
+/// writes stay optional in frame streams; intro scripts normally apply the
+/// palette as a separate script element.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FrameState {
     /// Text-mode screen chars, exactly `TextScreen::screen_chars`.

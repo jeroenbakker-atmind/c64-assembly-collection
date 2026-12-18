@@ -230,6 +230,12 @@ impl<'a> SequenceEmitter<'a> {
                 SequenceStep::WaitRefreshes(refreshes) => {
                     builder.lda_imm(*refreshes).jsr_addr("engine__refresh__wait_n");
                 }
+                SequenceStep::SetPalette(palette) => {
+                    builder
+                        .lda_imm(u8::from(palette[0]))
+                        .ldx_imm(u8::from(palette[1]))
+                        .jsr_addr("engine__set_palette4");
+                }
                 SequenceStep::RepeatCount { count, prelude, body } => {
                     if *count == 0 {
                         continue;
@@ -469,6 +475,11 @@ impl<'a> SequenceEmitter<'a> {
                     lines.push(format!("    lda #{refreshes}"));
                     lines.push("    jsr engine__refresh__wait_n".to_string());
                 }
+                SequenceStep::SetPalette(palette) => {
+                    lines.push(format!("    lda #${:02X}", u8::from(palette[0])));
+                    lines.push(format!("    ldx #${:02X}", u8::from(palette[1])));
+                    lines.push("    jsr engine__set_palette4".to_string());
+                }
                 SequenceStep::RepeatCount { count, prelude, body } => {
                     if *count == 0 {
                         continue;
@@ -672,6 +683,13 @@ fn validate_steps(steps: &[SequenceStep], active: &mut Option<ResourceId>, in_lo
                 if *refreshes == 0 {
                     return Err(EmitError::Validation(
                         "WaitRefreshes count must be non-zero".to_string(),
+                    ));
+                }
+            }
+            SequenceStep::SetPalette(_) => {
+                if in_loop {
+                    return Err(EmitError::Validation(
+                        "SetPalette must not appear in a loop body".to_string(),
                     ));
                 }
             }

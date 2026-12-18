@@ -18,6 +18,7 @@ use c64_assembler::{
     validator::{Error as AssemblerError, Validator},
     Application,
 };
+use c64_colors::colors::Color;
 use cbm::{
     disk::{directory::FileType, Id},
     Petscii,
@@ -246,6 +247,24 @@ impl IntroScript {
             return self;
         }
         self.sequence = self.sequence.clone().wait_refreshes(refreshes);
+        self
+    }
+
+    /// Set the text-mode palette at this point in the script.
+    ///
+    /// Frame resources carry only screen and charset updates; the script owns
+    /// the palette. `palette[0]` becomes the background and border colour and
+    /// `palette[1]` becomes the character colour. The remaining two entries
+    /// are retained in the four-colour palette model for stream compatibility.
+    ///
+    /// Like `load` and `wait_loaded`, this is a top-level step and is rejected
+    /// inside `repeat_count` / `repeat_until` bodies.
+    pub fn set_palette(&mut self, palette: [Color; 4]) -> &mut Self {
+        if self.nested {
+            self.fail("set_palette is only allowed at the top level of a script");
+            return self;
+        }
+        self.sequence = self.sequence.clone().set_palette(palette);
         self
     }
 
@@ -1069,6 +1088,55 @@ mod tests {
     }
 
     #[test]
+    fn palette_is_a_separate_top_level_script_element() {
+        let palette = [Color::Black, Color::White, Color::DarkGrey, Color::Grey];
+        let build = Intro::new("intro_main")
+            .resource_encoded("act1", &demo_with_frames(2))
+            .resource_encoded("act2", &demo_with_frames(1))
+            .script(|resources, script| {
+                let act1 = resources.get("act1")?;
+                let act2 = resources.get("act2")?;
+                script.load(act1);
+                script.wait_loaded();
+                script.load(act2);
+                script.repeat_until(Condition::LoadComplete, |body| {
+                    body.play(act1);
+                });
+                script.set_palette(palette);
+                script.play(act1);
+                script.play(act2);
+                Ok(())
+            })
+            .unwrap();
+        let act1 = build.plan.id("act1");
+        let act2 = build.plan.id("act2");
+        let steps = &build.sequence.steps;
+        let palette_index = steps
+            .iter()
+            .position(|step| matches!(step, SequenceStep::SetPalette(value) if *value == palette))
+            .expect("palette step missing");
+        assert!(matches!(steps[palette_index - 1], SequenceStep::RepeatUntil { .. }));
+        assert!(matches!(
+            &steps[palette_index + 1],
+            SequenceStep::PlayFrames { resource, .. } if *resource == act1
+        ));
+        assert!(matches!(
+            &steps[palette_index + 2],
+            SequenceStep::PlayFrames { resource, .. } if *resource == act2
+        ));
+        if let SequenceStep::RepeatUntil { prelude, body, .. } = &steps[palette_index - 1] {
+            assert!(!prelude
+                .iter()
+                .chain(body.iter())
+                .any(|step| matches!(step, SequenceStep::SetPalette(_))));
+        }
+
+        let application = build_application(&build.plan, &build.sequence, "intro_main", false).unwrap();
+        let source = DasmGenerator::default().generate(application).unwrap();
+        assert!(source.contains("  lda #$00\n  ldx #$01\n  jsr engine__set_palette4"));
+    }
+
+    #[test]
     fn facade_emits_sequence_assembly_and_resource_table() {
         let build = facade_build(&demo_with_frames(3), &demo_with_frames(1));
         let application = build_application(&build.plan, &build.sequence, "intro_main", false).unwrap();
@@ -1183,6 +1251,19 @@ mod tests {
             })
             .unwrap_err();
         assert!(matches!(nested_repeat, IntroError::InvalidScript(_)));
+
+        let nested_palette = Intro::new("intro_main")
+            .resource_encoded("act1", &demo)
+            .script(|resources, script| {
+                let act1 = resources.get("act1")?;
+                script.repeat_count(2, |body| {
+                    body.play(act1);
+                    body.set_palette([Color::Black, Color::White, Color::DarkGrey, Color::Grey]);
+                });
+                Ok(())
+            })
+            .unwrap_err();
+        assert!(matches!(nested_palette, IntroError::InvalidScript(_)));
     }
 
     #[test]
@@ -1354,6 +1435,7 @@ mod tests {
             ".script(",
             ".load(",
             ".play(",
+            ".set_palette(",
             "repeat_until",
             "Condition::LoadComplete",
             ".write_disk(",

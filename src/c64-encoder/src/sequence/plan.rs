@@ -1212,7 +1212,11 @@ fn allocate_slots_in_steps(
                 allocate_slots_in_steps(resources, prelude, free, live, assigned, retired, true)?;
                 allocate_slots_in_steps(resources, body, free, live, assigned, retired, true)?;
             }
-            SequenceStep::Init | SequenceStep::WaitLoaded | SequenceStep::WaitRefreshes(_) | SequenceStep::End => {}
+            SequenceStep::Init
+            | SequenceStep::WaitLoaded
+            | SequenceStep::WaitRefreshes(_)
+            | SequenceStep::SetPalette(_)
+            | SequenceStep::End => {}
         }
     }
     Ok(())

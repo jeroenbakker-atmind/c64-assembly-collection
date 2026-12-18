@@ -1,5 +1,6 @@
 use std::{fmt, path::Path};
 
+use c64_colors::colors::Color;
 use c64_encoder::intro::{Condition, Intro, IntroError};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -41,6 +42,9 @@ fn build_dev_disk() -> Result<(), IntroError> {
             script.repeat_until(Condition::LoadComplete, |body| {
                 body.play(loading_animation);
             });
+            // The loading animation keeps the BASIC palette. Switch to the
+            // intro palette as a separate script element before Act 1 starts.
+            script.set_palette([Color::Black, Color::White, Color::DarkGrey, Color::Grey]);
             script.play(act1);
             script.play(act2);
             Ok(())
