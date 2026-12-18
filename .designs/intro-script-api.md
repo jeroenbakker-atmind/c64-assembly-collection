@@ -90,6 +90,10 @@ impl IntroScript {
     pub fn load<H: Handle>(&mut self, resource: H) -> &mut Self;
     pub fn wait_loaded(&mut self) -> &mut Self;
 
+    // Frame resources carry screen/charset updates only; the script owns the
+    // palette. Top-level only, like load/wait_loaded.
+    pub fn set_palette(&mut self, palette: [Color; 4]) -> &mut Self;
+
     // One `play` covers the whole registered resource. FrameResource carries
     // its own frame count; no plan.frames(name) call and no part iteration.
     pub fn play(&mut self, resource: FrameResource) -> &mut Self;
@@ -127,6 +131,7 @@ impl IntroBuild {
 The user file should look roughly like this:
 
 ```rust
+use c64_colors::colors::Color;
 use c64_encoder::intro::{Condition, Intro, IntroError};
 use std::{fmt, path::Path};
 
@@ -161,6 +166,7 @@ fn main() -> Result<(), IntroError> {
             script.repeat_until(Condition::LoadComplete, |body| {
                 body.play(act1);
             });
+            script.set_palette([Color::Black, Color::White, Color::DarkGrey, Color::Grey]);
             script.play(act2);
             Ok(())
         })?;
@@ -176,7 +182,9 @@ fn main() -> Result<(), IntroError> {
 
 `repeat_until(LoadComplete, ...)` is a post-check loop: it always plays one complete pass before checking the load result, and every loop body is a complete pass. A load that finishes before the loop starts, or during a pass, therefore switches only at a pass boundary. The loop owns the final load-result check, including the abort path on error, so no second `wait_loaded()` is needed. The author sees only whole resources; the façade allocates consecutive frame slots and emits ordinary 6502 for the loop.
 
-Build-time rules keep the script flat: `load` and `wait_loaded` are only legal at the top level, and repeats (`repeat_count`/`repeat_until`) must not be nested. A body may contain only playback and refresh steps. The façade returns `IntroError::InvalidScript` for violations, and the low-level emitter validator rejects the same shapes.
+Build-time rules keep the script flat: `load`, `wait_loaded`, and `set_palette` are only legal at the top level, and repeats (`repeat_count`/`repeat_until`) must not be nested. A body may contain only playback and refresh steps. The façade returns `IntroError::InvalidScript` for violations, and the low-level emitter validator rejects the same shapes.
+
+Rendered frame resources contain only screen and charset updates; they no longer embed palette commands. `set_palette` is a separate script element that applies the text-mode palette: `palette[0]` sets background and border, and `palette[1]` fills all color RAM (entries 2 and 3 are unused in text mode). It emits a direct `lda`/`ldx`/`jsr engine__set_palette4`, so the palette changes exactly where the script calls it. Placing it immediately before the first intro act preserves the BASIC palette during loading/looping animation while establishing the intro palette for act playback. Calling `set_palette` inside a loop or nesting it in a repeat is rejected at build time.
 
 Loop placement stays in the same script closure. Counted and condition loops are already scriptable with `repeat_count` / `repeat_until`; hand-written `Label`/`Goto` support from `.designs/intro-loop-goto.md` remains deferred:
 
@@ -203,6 +211,7 @@ Loop placement stays in the same script closure. Counted and condition loops are
 | `plan.frames(name)` | `FrameResource` carries its hidden frame count |
 | Slot-sized parts and prefix filters `act1_p` / `act2_p` | removed: one act is one resource/load range |
 | `SequenceStep::{Load,WaitLoaded,RepeatUntil,PlayFrames}` | `load`, `wait_loaded`, `play`, `repeat_until` statements written in `script()` |
+| Per-frame `SetPalette4`/`SetBorderColor` stream commands | `set_palette(...)` script step; frame resources carry screen/charset updates only |
 | `Sequence::init()` / `.end()` | added automatically |
 | Consecutive slot allocation for a multi-slot resource | automatic before emission |
 | `SequenceEmitter::emit` | internal |

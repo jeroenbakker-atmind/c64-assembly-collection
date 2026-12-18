@@ -1,193 +1,183 @@
-# Charset Redundancy Reduction — Plan
+# Charset Redundancy Reduction — Implementation and Evaluation
 
-## 1. Goal
+## 1. Goal and constraints
 
-Reduce charset-upload churn in the final animation stream, especially in Act 1, without changing the stream format or the rendered frames.
+Reduce charset-upload churn in the final animation stream, especially in Act 1, without changing the stream wire format, the 6502 decoders, or the rendered frames.
 
-“Frequently used” must not mean only frame count. A glyph with one long run cannot be reuploaded. The glyphs worth protecting are those with many on-screen cells, several separated runs, and short repeat gaps.
+Constraints preserved throughout:
 
-## 2. Current baseline
+- The 16-bit (4×4) glyph representation stored in the stream is unchanged. The 160×100 frames map 2×2 to 320×200, so glyph rows/columns are duplicated, but C64 charset RAM still stores 8 bytes per glyph. Revisiting that representation is out of scope.
+- The first frame keeps a full charset upload (including zero glyphs) because real C64 RAM is not assumed to be zero-initialized.
+- Charset updates are emitted before screen updates, and a slot visible in the previous screen must not change underneath it.
+- The stream format and decoder commands (`UpdateCharsU16Encoded`, `UpdateCharsRangedU16Encoded`) are unchanged.
+
+## 2. Baseline
 
 From `.designs/charset-redundancy.md`:
 
-| Act | Uploads | Unique glyphs | Reuploads after eviction | Redundant B | Redundant % | Stream B |
-|---:|---:|---:|---:|---:|---:|---:|
-| 1 | 1,207 | 846 | 361 | 1,085 | 31.57% | 10,405 |
-| 2 | 170 | 170 | 0 | 2 | 0.59% | 1,956 |
-| **total** | 1,377 | - | 361 | 1,087 | 28.78% | 12,361 |
+| Act | Uploads | Unique glyphs | Reuploads after eviction | Redundant B | Redundant % | Stream B | Commands |
+|---:|---:|---:|---:|---:|---:|---:|---:|
+| 1 | 1,207 | 846 | 361 | 1,085 | 31.57% | 10,405 | 105 |
+| 2 | 170 | 170 | 0 | 2 | 0.59% | 1,956 | 47 |
+| **total** | 1,377 | - | 361 | 1,087 | 28.78% | 12,361 | 152 |
 
-Act 2 was measured with all 100 frames on disk and is already near optimal. The work should focus on `build_frames_initial()` in `src/c64/examples/encode_cube.rs`.
+Act 2 was measured with all 100 frames on disk and was already near optimal. The work focused on `build_frames_initial()` in `src/c64-encoder/src/render_resource.rs`.
 
-## 3. Why churn happens
+## 3. Why churn happened
 
-`build_frames_initial()`:
+The original `build_frames_initial()`:
 
-1. builds `usages: HashMap<BitEncodedChar, Vec<usize>>`,
-2. sorts glyphs by `(frame count, glyph bits)`,
-3. assigns each glyph to the first slot whose frames are free,
-4. reserves one extra frame after a run ends so a slot is not changed while its old glyph is still visible,
-5. dilates gap frames so every slot has a value.
+1. built `usages: HashMap<BitEncodedChar, Vec<usize>>`,
+2. sorted glyphs by `(frame count, glyph bits)`,
+3. assigned each glyph to the first slot whose frames were free,
+4. reserved one extra frame after a run ended so a slot was not changed while its old glyph was still visible,
+5. dilated gap frames so every slot had a value.
 
-The first-fit step reuses a slot during a gap between two runs of the same glyph. When that glyph reappears, the slot must be written again. That is a reupload after eviction.
+First-fit reuse during a gap evicted a glyph and forced it to be uploaded again when it reappeared. The 361 Act-1 reuploads and 1,085 B of redundant payload made that visible.
 
-The fact that Act 1 has 846 distinct glyphs does **not** by itself prove that 590 reuploads are unavoidable. If the active intervals of glyphs fit within 256 slots, a better interval-coloring allocator can keep every glyph in one slot for its whole life. Phase 2 measures this.
+## 4. Algorithm survey
 
-## 4. Phase 1 — Diagnose before changing behavior
+The problem is an offline, capacity-limited glyph cache (256 slots) with location-dependent write costs and a visibility guard on slot rewrites. Several related algorithm families were considered.
 
-No encoder behavior change in this phase.
+| Algorithm family | Property / guarantee | Fit and decision |
+|---|---|---|
+| Belady/MIN offline cache replacement | Optimal number of cache misses for a fixed-capacity cache when every miss has equal cost | Used to generate the residency segments. It ignores slot placement and exact command packing, and needs the visibility filter (cannot evict previous/current-frame glyphs). Ties broken deterministically. |
+| Interval coloring / interval partitioning | Interval graphs are perfectly colorable; minimum colors equals maximum overlap | Segments become intervals. Reuse is gated by `available_at = last_use_frame + 2` to respect the visibility transition frame. The assignment is cost-aware rather than plain first-fit. |
+| Dynamic storage allocation / interval allocation | First-fit/best-fit reuse for interval storage, compaction strategies | Similar model, but segments are unit-size slots and location changes command packing. Pure best-fit/first-fit does not optimize stream bytes, so it was used only as a conceptual reference. |
+| Consecutive-ones / seriation / minimum linear arrangement | Orders items so related sets are contiguous; layout optimization is NP-hard in general | Captures the benefit of making per-frame changed slots contiguous for ranged commands. Solved here with deterministic local search exploiting the exact fast cost oracle. |
+| Local search / simulated annealing | Pairwise/ordering moves improve a layout; annealing can escape local optima | Implemented as deterministic steepest-descent pairwise slot swaps. Simulated annealing was rejected: it would add randomness/tuning and runtime for a small residual gain over descent. |
+| Exact partitioned dynamic programming | Optimal partition of a fixed changed set into indexed entries and contiguous ranged spans | Implemented in `transition.rs` (`choose_best_charset_delta`), with an exact `O(n)` helper (`charset_delta_cost_for_changed_slots`) for allocator evaluation. |
 
-### 4.1 Build per-glyph usage records
+## 5. Implemented algorithm
 
-In `encode_cube.rs`, create a usage record containing:
+### 5.1 Belady/MIN residency segments
 
-- encoded glyph value
-- total cell occurrences across all frames
-- number of frames used
-- consecutive run list `(start, end)`
-- guard frame after each run
-- reupload count and redundant bytes from the final stream
+`build_frames_initial()` in `src/c64-encoder/src/render_resource.rs`:
 
-Use deterministic tie-breakers from glyph bits.
+1. Builds per-glyph usage frames in a `BTreeMap` and `frame_glyphs: Vec<Vec<BitEncodedChar>>` for deterministic iteration.
+2. Collects first-appearance glyphs and fills up to 256 slots at frame 1. Frame 1 keeps `allow_partial_updates = false`, emitting a full charset upload including zero glyphs to initialize unknown C64 RAM.
+3. Walks frames in order. Missing glyphs either take a free slot or evict the resident glyph that is not in the previous frame's unique glyphs and not in the current frame's unique glyphs, maximizing `(next_use(after_frame), glyph, slot)` — Belady's farthest-next-use rule with deterministic tie-break.
+4. Every load-to-eviction/end run becomes a `GlyphSegment { glyph, start_frame, last_use_frame }`.
 
-### 4.2 Extend the redundancy checker
+The previous/current-frame filter prevents overwriting a slot while its old or new contents are visible.
 
-Extend `src/c64-encoder-reporting/src/checks/char_redundancy.rs` with an optional detail mode:
+### 5.2 Visibility-guarded interval coloring and cost-aware assignment
 
-- top reuploaded glyphs by redundant bytes
-- their cell count and frame count
-- their repeat-gap distribution
-- whether they qualify as “hot” by cell usage
+Segments are grouped by `start_frame`. A segment ending at `last_use_frame` is not reusable for one transition frame, so `available_at[slot] = last_use_frame + 2`; the slot is free at `frame >= available_at[slot]`. The resulting interval coloring asserts that enough free slots exist at every frame (Act 1 peaks at 256 required active segments).
 
-This is the explicit check that frequently used glyphs are not being overwritten.
+For each start frame:
 
-### 4.3 Add per-strategy comparison
+- sort the segment group by `(last_use_frame, segment_id)` so earlier-ending segments are placed first,
+- if there is free capacity, choose the free slots greedily for the exact indexed/ranged cost of changing all slots assigned in that frame (`charset_delta_cost_for_changed_slots`),
+- frame 1 simply uses the initial free slots.
 
-Add a table to `src/c64-encoder-reporting/src/reports/command_report.rs`:
+The charset contents are then reconstructed frame by frame; slots retain their previous glyph until a new segment starts in them.
 
-| strategy | uploads | reuploads | redundant B | redundant % | stream B |
-|---|---:|---:|---:|---:|---:|
+### 5.3 Local physical-slot permutation
 
-Compare `initial`, `one_charmap`, and `static_with_dynamic_charset` directly.
+After logical segment assignment, `optimize_charset_slot_order()` searches for a physical slot permutation that reduces the exact charset stream cost:
 
-## 5. Phase 2 — Interval-aware slot assignment
+- Build `changed_logical_slots` for each frame transition.
+- For every pair of logical slots, only frames touching either slot can change cost; evaluate each candidate swap incrementally on those frames using the fast exact cost helper.
+- Repeatedly apply the single best improving swap until no swap improves, capped at 256 passes.
 
-Replace first-fit-by-usage-count with interval coloring.
+This is deterministic and typically converges in a few passes. It aligns co-changing slots so ranged commands cover more changes contiguously and indexed updates avoid extra command headers.
 
-### 5.1 Build extended intervals
+### 5.4 Exact indexed/ranged charset delta packing
 
-For each glyph, build intervals from its usage runs plus the guard frame after each run. The guard frame keeps a slot unchanged while the old glyph is still visible.
+`choose_best_charset_delta()` in `src/c64-encoder/src/encoder/transition.rs` computes the exact minimum byte cost for a fixed changed-slot set:
 
-### 5.2 Best-fit assignment
+- indexed command: `2 + 3 * glyph_count` bytes (one shared header, 3 B per entry),
+- ranged command: `3 + 2 * slot_count` bytes, with at most 255 slots per command; a ranged command may safely rewrite unchanged slots in a gap.
 
-Process intervals by start frame. For each interval, choose the free slot whose last used frame is latest, instead of the first free slot in allocation order.
+The DP partitions changed slots in ascending order into indexed entries and ranged spans. `charset_delta_cost_for_changed_slots()` is the streaming `O(n)` cost helper, including the 255-slot limit; tests verify it matches the exact DP and that emitted commands reproduce the target charset for slot-boundary cases and frame 1 full uploads.
 
-This minimizes the number of simultaneously occupied slots and avoids unnecessary slot reuse.
+## 6. Results
 
-### 5.3 Measure overlap
+### 6.1 Stream size and command counts
 
-Report:
+| Act | Strategy | Baseline commands | Final commands | Baseline stream B | Final stream B | Delta |
+|---:|---|---:|---:|---:|---:|---:|
+| 1 | `initial` | 105 | 162 | 10,405 | 9,102 | -1,303 (-12.52%) |
+| 2 | `one_charmap` | 47 | 47 | 1,956 | 1,956 | 0 |
+| **total** | | **152** | **209** | **12,361** | **11,058** | **-1,303 (-10.54%)** |
 
-- maximum number of extended intervals covering any frame
-- number of slots actually used
-- reupload count and redundant bytes
+The -1,303 B split is **-1,300 B** from the charset allocator/re-encoding and **-3 B** from removing the embedded `set_palette4` stream command: the palette is now a separate script step (`engine__set_palette4`) applied before Act 1. The stream command summary therefore reports `set_palette4: 0`.
 
-If `max_overlap <= 256`, every glyph can keep one slot for its whole life. Reuploads should fall to zero.
+### 6.2 Redundancy
 
-If `max_overlap > 256`, the excess is the real capacity limit and Phase 3 is required.
+| Act | Uploads | Unique glyphs | First uploads | Reuploads after eviction | Duplicates while resident | Same-slot rewrites | Redundant uploads | Upload payload B | Command overhead B | Redundant B | Redundant % | Stream B |
+|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| 1 baseline | 1,207 | 846 | 845 | 361 | 1 | 0 | 362 | 3,437 | 51 | 1,085 | 31.57% | 10,405 |
+| 1 final | 924 | 846 | 845 | 73 | 1 | 5 | 79 | 1,935 | 195 | 181 | 9.35% | 9,102 |
+| 2 baseline | 170 | 170 | 169 | 0 | 1 | 0 | 1 | 340 | 2 | 2 | 0.59% | 1,956 |
+| 2 final | 170 | 170 | 169 | 0 | 1 | 0 | 1 | 340 | 2 | 2 | 0.59% | 1,956 |
+| **total baseline** | 1,377 | - | 1,014 | 361 | 2 | 0 | 363 | 3,777 | 53 | 1,087 | 28.78% | 12,361 |
+| **total final** | 1,094 | - | 1,014 | 73 | 2 | 5 | 80 | 2,275 | 197 | 183 | 8.04% | 11,058 |
 
-### 5.4 Dilation
+Summary of change:
 
-Once slot ownership is explicit, simplify dilation where possible. Unused slots can stay zero. Do not emit charset writes for unused slots.
+- Stream bytes: `12,361 -> 11,058` (`-1,303 B`, `-10.54%`).
+- Upload payload: `3,777 -> 2,275 B` (`-1,502 B`).
+- Command overhead: `53 -> 197 B` (`+144 B`) because indexed updates and changed slot transitions add headers.
+- Redundant bytes: `1,087 -> 183 B` (`-904 B`, `-83.2%`).
+- Redundant uploads: `363 -> 80`; reuploads after eviction: `361 -> 73`.
+- Screen command bytes adjust slightly (`8,531 -> 8,586 B`, `+55 B`) because screen commands are re-encoded for the new slot assignments and the 3 B palette command moved out of the stream.
+- Act 2 stays on `one_charmap`; its 2 B residual is the initial zero-glyph duplicate.
 
-## 6. Phase 3 — Pin hot glyphs and add a cache policy
+### 6.3 Residual capacity-driven churn
 
-Only needed if Phase 2 shows genuine over-capacity.
+Act 1 uses **846 distinct glyphs** but only **256 charset slots**. Evictions are unavoidable. The final Act-1 residual of 73 reuploads after eviction plus the initial zero-glyph duplicate and 5 same-slot rewrites accounts for 79 redundant uploads / 181 B (9.35% of upload payload). This is a capacity limit, not an allocator bug: the `initial` strategy is chosen by stream byte size, and Belady/MIN minimizes item misses under uniform costs without modeling exact slot packing or the checker's redundancy metric.
 
-### 6.1 Pinning
+### 6.4 Runtime
 
-Select glyphs from Phase 1 with the highest avoidable reupload cost and highest cell usage.
+- Encoder: running the release `encode_cube` example completes in about `1.58 s` wall on the development machine, including reading the 202 source frames, encoding, printing the report, and writing the 202 debug PNGs.
+- C64 playback: without warp, the 200 intro frames play at 4 refreshes per frame on PAL 50 Hz, i.e. a nominal `16.0 s`. Real VICE returned to BASIC `17.29 s` after the palette switch; that wall-clock interval includes sparse monitor probes and five screenshot pauses. Playback therefore keeps the expected frame pacing.
+- The palette is applied once by the script (`engine__set_palette4`: A → `$D020/$D021`, X → 1024-byte color RAM loop) immediately before Act 1, rather than being decoded as a per-frame stream command.
 
-A pinned glyph gets one dedicated slot for the whole animation. It is uploaded once and never evicted.
-
-### 6.2 Belady-style allocation for the rest
-
-For the remaining glyphs, process frames in order:
-
-- use a free slot when one exists,
-- otherwise evict the resident glyph whose next use is farthest away,
-- never evict a glyph whose slot is still visible in the previous frame.
-
-This keeps short-gap glyphs resident and pushes out glyphs that will not be needed soon.
-
-### 6.3 Pin-budget sweep
-
-Try a deterministic set of pin budgets, for example:
-
-- `0`
-- `16`
-- `32`
-- `64`
-- `96`
-
-For each budget, record stream bytes and redundancy. Choose the smallest stream. Break ties with lower redundant bytes.
-
-### 6.4 Add a strategy variant
-
-Add `Strategy::PinnedInitial` so the existing `initial` strategy remains a baseline. If the new strategy produces the smallest stream, `encode_act()` will select it automatically.
-
-## 7. Phase 4 — Validation and documentation
+## 7. Validation
 
 ### 7.1 Commands
-
-Run:
 
 ```bash
 cargo fmt --all -- --check
 cargo test --workspace
-cargo run -p c64 --example encode_cube
+cargo run --release --example encode_cube
 ```
 
-Then check the debug PNG aggregate hash:
+Both formatting and the full workspace test suite pass (including 84 `c64-encoder` library tests and integration/doctests).
 
-```bash
-find resources/render -name 'debug.*.png' -type f -print0 | sort -z | xargs -0 shasum -a 256 | shasum -a 256
-```
+### 7.2 Rendered frames
 
-Expected hash for the current 202 debug PNGs:
+The debug PNGs include a right-hand charset/panel that reflects physical slot assignments, so full-file hashes differ from baseline. Extracting only the `320×200` C64 screen region from all 202 debug PNGs produces the baseline aggregate hash:
 
 ```text
-476e1fa29fd2bcdcfc833daf10c114e2f323623b59991c89c5fd8c3813d677cd
+cb2d9442f18deb08632356580212c438da72707027fa1c97050aadf7210a25f6
 ```
 
-Also run VICE playback, because slot numbers change even when rendered output is identical.
+Thus frame rendering is unchanged. The old full-PNG hash (`476e1fa29fd2bcdcfc833daf10c114e2f323623b59991c89c5fd8c3813d677cd`) is no longer an acceptance criterion because the debug panel intentionally changes with slot ordering.
 
-### 7.2 Acceptance criteria
+### 7.3 Real VICE playback
 
-- Act 1 redundant bytes drop below the current `1,085 B / 31.57%`.
-- Final chosen stream does not grow beyond `12,361 B`.
-- All 202 debug PNGs remain identical (`476e1fa29fd2bcdcfc833daf10c114e2f323623b59991c89c5fd8c3813d677cd`).
-- VICE playback remains correct.
+Validated in VICE 3.8 `x64sc` (PAL, true 1541 `-drive8truedrive`, `+warp` = no warp) by loading and running `development.D64` through the normal `load"intro",8,1` / `run` path:
 
-### 7.3 Documentation
+- **Initial BASIC screen**: `D018=$15`; border/background `$E/$6`; color RAM `$E`; `READY.` present.
+- **Loading/looping animation**: engine active (`D018=$CB`), still using the BASIC palette (`$D020=$E`, `$D021=$6`, color RAM `$E`), confirming the loading animation inherits the BASIC palette instead of embedding a palette.
+- **Separate script palette step**: at Act 1 start the script calls `engine__set_palette4`; monitor read `$D020=0`, `$D021=0`, and a full dump of `$D800..$DBFF` contained 1024/1024 entries with color `1` (white).
+- **Act 1 / Act 2 frames**: screenshots during playback matched the rendered debug frames exactly in the `320×200` screen region (0 differing RGB bytes): Act 1 matched `debug.001.0001.png`, `.0027`, `.0061`; Act 2 matched `debug.002.0011.png`, `.0061`.
+- **Return to BASIC**: `D018` restored to `$15`; monitor and screenshot show the prompt with `RUN` / `READY.` again. Playback returned to BASIC about `17.29 s` after the palette switch (monitor/screenshot pauses included; nominal `16.0 s` for 200 frames at 4 refreshes/frame PAL).
 
-Update `.designs/charset-redundancy.md` with:
+## 8. Risks, limits, and touchpoints
 
-- the interval-coloring and pinning algorithm,
-- hot-glyph definitions,
-- before/after measurements,
-- the remaining unavoidable churn caused by 256-slot capacity.
+- The allocator relies on containing all active segments within 256 slots; violations fail with an assertion instead of emitting a corrupt stream.
+- Belady/MIN + greedy interval coloring + local search is not a proof of global optimality for the combined cache/layout problem, but it gives a large measured reduction with deterministic output.
+- Ranged updates benefit from contiguous slots and indexed updates add overhead; the exact DP and physical permutation explicitly trade these off, and command overhead is reported separately.
+- The checker measures uploaded glyph values, not visual correctness; screen-region hashes and real VICE playback are the correctness checks.
 
-## 8. Risks
+Touchpoints:
 
-- Too many pinned glyphs can starve short-lived glyphs. Measure the pin budget.
-- Ranged charset updates benefit from contiguous slot changes. The new allocator may fragment them; measure command overhead separately from payload.
-- Different slot assignments change screen command bytes even when frames look identical. The debug PNG hash is the main equivalence check.
-- The checker measures uploaded glyph values, not visual correctness. VICE playback must still be checked.
-
-## 9. Touchpoints
-
-- `src/c64/examples/encode_cube.rs` — usage records, allocator, strategy variant.
-- `src/c64-encoder-reporting/src/checks/char_redundancy.rs` — detailed churn diagnostics.
-- `src/c64-encoder-reporting/src/reports/command_report.rs` — per-strategy comparison table.
-- `.designs/charset-redundancy.md` — measurements and caveats.
-- `.designs/charset-redundancy-reduction.md` — this plan.
+- `src/c64-encoder/src/render_resource.rs` — Belady segment generation, visibility-guarded interval coloring, reconstruction, local slot permutation.
+- `src/c64-encoder/src/encoder/transition.rs` — exact indexed/ranged charset delta DP, fast exact cost helper, focused tests.
+- `.designs/charset-redundancy.md` — redundancy metric, final allocator summary, before/after measurements, acceptance evidence.
+- `.designs/charset-redundancy-reduction.md` — this implementation/evaluation record.
+- `src/c64-encoder-reporting/src/checks/char_redundancy.rs` — final-stream redundancy accounting (unchanged).
