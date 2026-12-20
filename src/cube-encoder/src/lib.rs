@@ -2,7 +2,7 @@ use c64::image_io::write_png::write_png;
 use c64_encoder::{
     encoder::utils::print_vechex,
     evaluator::evaluate,
-    render_resource::{encode_render_resource, RenderResource, ResourceUsage},
+    render_resource::{encode_render_resource, RenderResource, ResourceMode, ResourceUsage},
 };
 use c64_encoder_reporting::reports::command_report::{build_command_summary, print_command_summary, CommandSummary};
 
@@ -16,7 +16,7 @@ pub fn run() {
 fn encode_act(act: u32) -> CommandSummary {
     let resource = RenderResource::from_path(format!("resources/render/{act:03}/"))
         .unwrap_or_else(|error| panic!("failed to load act {act}: {error}"));
-    let encoded = encode_render_resource(&resource, &ResourceUsage::default())
+    let encoded = encode_render_resource(&resource, ResourceMode::BlackWhite, &ResourceUsage::default())
         .unwrap_or_else(|error| panic!("failed to encode act {act}: {error}"));
     let bytes = encoded.frames.build();
 

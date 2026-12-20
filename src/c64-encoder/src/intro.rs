@@ -37,6 +37,7 @@ use crate::{
 #[cfg(test)]
 use crate::builder::frames::EncodedFrames;
 
+pub use crate::render_resource::ResourceMode;
 pub use crate::sequence::Condition;
 
 /// Refreshes waited after reset before the first disk command. A real 1541
@@ -250,21 +251,48 @@ impl IntroScript {
         self
     }
 
-    /// Set the text-mode palette at this point in the script.
+    /// Set the single-colour text-mode palette at this point in the script.
     ///
     /// Frame resources carry only screen and charset updates; the script owns
-    /// the palette. `palette[0]` becomes the background and border colour and
-    /// `palette[1]` becomes the character colour. The remaining two entries
-    /// are retained in the four-colour palette model for stream compatibility.
+    /// the palette and VIC-II mode. `background` becomes the background and
+    /// border colour, `foreground` fills colour RAM, and VIC-II multicolour
+    /// mode is cleared.
     ///
     /// Like `load` and `wait_loaded`, this is a top-level step and is rejected
     /// inside `repeat_count` / `repeat_until` bodies.
-    pub fn set_palette(&mut self, palette: [Color; 4]) -> &mut Self {
+    pub fn palette(&mut self, background: Color, foreground: Color) -> &mut Self {
         if self.nested {
-            self.fail("set_palette is only allowed at the top level of a script");
+            self.fail("palette is only allowed at the top level of a script");
             return self;
         }
-        self.sequence = self.sequence.clone().set_palette(palette);
+        self.sequence = self.sequence.clone().palette(background, foreground);
+        self
+    }
+
+    /// Set the four-colour multicolour text palette and enable multicolour mode.
+    ///
+    /// `background`, `color1`, and `color2` are written to `$D021`..`$D023`.
+    /// `foreground` fills colour RAM with bit 3 set and must therefore be a
+    /// colour in 0..=7. Like [`Self::palette`], this is top-level only.
+    pub fn palette_multicolor(
+        &mut self,
+        background: Color,
+        color1: Color,
+        color2: Color,
+        foreground: Color,
+    ) -> &mut Self {
+        if self.nested {
+            self.fail("palette_multicolor is only allowed at the top level of a script");
+            return self;
+        }
+        if u8::from(foreground) > 7 {
+            self.fail("palette_multicolor foreground must be a colour in 0..=7");
+            return self;
+        }
+        self.sequence = self
+            .sequence
+            .clone()
+            .palette_multicolor(background, color1, color2, foreground);
         self
     }
 
@@ -373,6 +401,7 @@ enum FrameResourceRegistration<K> {
         key: K,
         name: String,
         path: PathBuf,
+        mode: ResourceMode,
     },
     #[cfg(test)]
     Encoded {
@@ -400,7 +429,10 @@ struct PreparedFrameResource<K> {
 }
 
 enum PreparedFrameResourceSource {
-    Render(RenderResource),
+    Render {
+        resource: RenderResource,
+        mode: ResourceMode,
+    },
     #[cfg(test)]
     Encoded(EncodedFrames),
 }
@@ -426,11 +458,12 @@ impl<K: ResourceKey> IntroBuilder<K> {
 
     /// Register one whole frame resource from a rendered frame directory.
     /// Acts are numbered by registration order.
-    pub fn resource(mut self, key: K, path: impl AsRef<Path>) -> Self {
+    pub fn resource(mut self, key: K, path: impl AsRef<Path>, mode: ResourceMode) -> Self {
         self.frame_resources.push(FrameResourceRegistration::RenderPath {
             name: key.to_string(),
             key,
             path: path.as_ref().to_path_buf(),
+            mode,
         });
         self
     }
@@ -523,14 +556,14 @@ impl<K: ResourceKey> IntroBuilder<K> {
         let mut prepared_frame_resources = Vec::with_capacity(frame_resources.len());
         for registration in frame_resources {
             match registration {
-                FrameResourceRegistration::RenderPath { key, name, path } => {
+                FrameResourceRegistration::RenderPath { key, name, path, mode } => {
                     let resource = RenderResource::from_path(&path)?;
                     let frame_count = resource.frame_count();
                     prepared_frame_resources.push(PreparedFrameResource {
                         key,
                         name,
                         frame_count,
-                        source: PreparedFrameResourceSource::Render(resource),
+                        source: PreparedFrameResourceSource::Render { resource, mode },
                     });
                 }
                 #[cfg(test)]
@@ -617,8 +650,11 @@ impl<K: ResourceKey> IntroBuilder<K> {
                 source,
             } = frame_resource;
             let frames = match source {
-                PreparedFrameResourceSource::Render(render_resource) => {
-                    let encoded = encode_render_resource(&render_resource, &usage)?;
+                PreparedFrameResourceSource::Render {
+                    resource: render_resource,
+                    mode,
+                } => {
+                    let encoded = encode_render_resource(&render_resource, mode, &usage)?;
                     if encoded.frames.frames.len() != frame_count as usize {
                         return Err(PlanError::InvalidResource(format!(
                             "{}: encoder produced {} frames, expected {}",
@@ -1089,7 +1125,6 @@ mod tests {
 
     #[test]
     fn palette_is_a_separate_top_level_script_element() {
-        let palette = [Color::Black, Color::White, Color::DarkGrey, Color::Grey];
         let build = Intro::new("intro_main")
             .resource_encoded("act1", &demo_with_frames(2))
             .resource_encoded("act2", &demo_with_frames(1))
@@ -1102,7 +1137,7 @@ mod tests {
                 script.repeat_until(Condition::LoadComplete, |body| {
                     body.play(act1);
                 });
-                script.set_palette(palette);
+                script.palette(Color::Black, Color::White);
                 script.play(act1);
                 script.play(act2);
                 Ok(())
@@ -1113,7 +1148,15 @@ mod tests {
         let steps = &build.sequence.steps;
         let palette_index = steps
             .iter()
-            .position(|step| matches!(step, SequenceStep::SetPalette(value) if *value == palette))
+            .position(|step| {
+                matches!(
+                    step,
+                    SequenceStep::SetPalette {
+                        background: Color::Black,
+                        foreground: Color::White
+                    }
+                )
+            })
             .expect("palette step missing");
         assert!(matches!(steps[palette_index - 1], SequenceStep::RepeatUntil { .. }));
         assert!(matches!(
@@ -1128,12 +1171,50 @@ mod tests {
             assert!(!prelude
                 .iter()
                 .chain(body.iter())
-                .any(|step| matches!(step, SequenceStep::SetPalette(_))));
+                .any(|step| matches!(step, SequenceStep::SetPalette { .. })));
         }
 
         let application = build_application(&build.plan, &build.sequence, "intro_main", false).unwrap();
         let source = DasmGenerator::default().generate(application).unwrap();
-        assert!(source.contains("  lda #$00\n  ldx #$01\n  jsr engine__set_palette4"));
+        assert!(source.contains("  lda #$00\n  ldx #$01\n  jsr engine__set_palette_single"));
+    }
+
+    #[test]
+    fn multicolor_palette_emits_four_colors_and_validates_foreground() {
+        let build = Intro::new("intro_main")
+            .resource_encoded("act1", &demo_with_frames(1))
+            .script(|resources, script| {
+                let act1 = resources.get("act1")?;
+                script.load(act1);
+                script.wait_loaded();
+                script.palette_multicolor(Color::Black, Color::DarkGrey, Color::LightGrey, Color::White);
+                script.play(act1);
+                Ok(())
+            })
+            .unwrap();
+        assert!(build.sequence.steps.iter().any(|step| matches!(
+            step,
+            SequenceStep::SetPaletteMulticolor {
+                background: Color::Black,
+                color1: Color::DarkGrey,
+                color2: Color::LightGrey,
+                foreground: Color::White
+            }
+        )));
+
+        let application = build_application(&build.plan, &build.sequence, "intro_main", false).unwrap();
+        let source = DasmGenerator::default().generate(application).unwrap();
+        assert!(source.contains(
+            "  lda #$01\n  sta PALETTE_FOREGROUND\n  lda #$00\n  ldx #$0B\n  ldy #$0F\n  jsr engine__set_palette_multicolor"
+        ));
+
+        let error = Intro::new("intro_main")
+            .script(|_: &IntroResources<&'static str>, script| {
+                script.palette_multicolor(Color::Black, Color::DarkGrey, Color::LightGrey, Color::Grey);
+                Ok(())
+            })
+            .unwrap_err();
+        assert!(matches!(error, IntroError::InvalidScript(_)));
     }
 
     #[test]
@@ -1258,12 +1339,25 @@ mod tests {
                 let act1 = resources.get("act1")?;
                 script.repeat_count(2, |body| {
                     body.play(act1);
-                    body.set_palette([Color::Black, Color::White, Color::DarkGrey, Color::Grey]);
+                    body.palette(Color::Black, Color::White);
                 });
                 Ok(())
             })
             .unwrap_err();
         assert!(matches!(nested_palette, IntroError::InvalidScript(_)));
+
+        let nested_multicolor = Intro::new("intro_main")
+            .resource_encoded("act1", &demo)
+            .script(|resources, script| {
+                let act1 = resources.get("act1")?;
+                script.repeat_count(2, |body| {
+                    body.play(act1);
+                    body.palette_multicolor(Color::Black, Color::DarkGrey, Color::LightGrey, Color::White);
+                });
+                Ok(())
+            })
+            .unwrap_err();
+        assert!(matches!(nested_multicolor, IntroError::InvalidScript(_)));
     }
 
     #[test]
@@ -1432,10 +1526,14 @@ mod tests {
         for required in [
             "Intro::new",
             ".resource(",
+            "ResourceMode::BlackWhite",
+            "ResourceMode::BlackWhiteBayer2x2",
+            "ResourceMode::MulticolorBayer2x2",
             ".script(",
             ".load(",
             ".play(",
-            ".set_palette(",
+            ".palette(",
+            ".palette_multicolor(",
             "repeat_until",
             "Condition::LoadComplete",
             ".write_disk(",
@@ -1475,7 +1573,7 @@ mod tests {
         let missing = std::env::temp_dir().join("c64-intro-resource-does-not-exist");
         let _ = fs::remove_dir_all(&missing);
         let error = Intro::new("intro_main")
-            .resource("act1", &missing)
+            .resource("act1", &missing, ResourceMode::BlackWhite)
             .script(|_, _| {
                 ran.set(true);
                 Ok(())
@@ -1491,7 +1589,7 @@ mod tests {
         let path = temp_frame_dir("counts", &["0001.png", "0002.png"]);
         let mut observed_frames = None;
         let error = Intro::new("intro_main")
-            .resource("act1", &path)
+            .resource("act1", &path, ResourceMode::BlackWhite)
             .script(|resources, _| {
                 observed_frames = Some(resources.get("act1")?.frames());
                 Err(IntroError::InvalidScript("stop before encoding".to_string()))
@@ -1502,7 +1600,7 @@ mod tests {
         assert_eq!(observed_frames, Some(2));
 
         let error = Intro::new("intro_main")
-            .resource("act1", &path)
+            .resource("act1", &path, ResourceMode::BlackWhite)
             .script(|resources, script| {
                 let act1 = resources.get("act1")?;
                 script.play_range(act1, 0, 3);

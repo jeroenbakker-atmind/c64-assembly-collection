@@ -850,11 +850,13 @@ fn engine_init_maps_the_custom_charset_in_vic_bank_zero() -> AssemblerResult<()>
 }
 
 #[test]
-fn engine_set_palette_applies_background_border_and_color_ram() -> AssemblerResult<()> {
+fn engine_set_palette_single_clears_multicolor_and_fills_color_ram() -> AssemblerResult<()> {
     let main = InstructionBuilder::default()
+        .lda_imm(0xD8)
+        .sta_addr("VIC2_CONTROL_2")
         .lda_imm(0x0E)
-        .ldx_imm(0x06)
-        .jsr_addr("engine__set_palette4")
+        .ldx_imm(0x0E)
+        .jsr_addr("engine__set_palette_single")
         .raw(&[0xFF])
         .build();
     let engine_data = ModuleBuilder::default()
@@ -877,11 +879,58 @@ fn engine_set_palette_applies_background_border_and_color_ram() -> AssemblerResu
 
     assert_eq!(cpu.memory.get_byte(0xD020), 0x0E);
     assert_eq!(cpu.memory.get_byte(0xD021), 0x0E);
+    assert_eq!(cpu.memory.get_byte(0xD016), 0xC8, "MCM bit must be cleared");
     for address in 0xD800..=0xDBFF {
         assert_eq!(
             cpu.memory.get_byte(address),
             0x06,
-            "color RAM ${address:04X} should receive palette[1]"
+            "color RAM ${address:04X} should receive foreground with bit 3 clear"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn engine_set_palette_multicolor_sets_mcm_and_color_ram_bit_3() -> AssemblerResult<()> {
+    let main = InstructionBuilder::default()
+        .lda_imm(0x01)
+        .sta_addr("PALETTE_FOREGROUND")
+        .lda_imm(0xC8)
+        .sta_addr("VIC2_CONTROL_2")
+        .lda_imm(0x00)
+        .ldx_imm(0x0B)
+        .ldy_imm(0x0F)
+        .jsr_addr("engine__set_palette_multicolor")
+        .raw(&[0xFF])
+        .build();
+    let engine_data = ModuleBuilder::default()
+        .instructions(
+            InstructionBuilder::default()
+                .label("engine_data")
+                .raw(&[0x00, 0x00])
+                .build(),
+        )
+        .build();
+    let application = ApplicationBuilder::default()
+        .include_vic2_defines()
+        .module(ModuleBuilder::default().instructions(main).build())
+        .module(engine_data)
+        .module(resource_table_module())
+        .add_engine_with_loader::<StubLoaderBackend>()
+        .build()?;
+    application.validate()?;
+    let mut cpu = run_program(application)?;
+
+    assert_eq!(cpu.memory.get_byte(0xD020), 0x00);
+    assert_eq!(cpu.memory.get_byte(0xD021), 0x00);
+    assert_eq!(cpu.memory.get_byte(0xD022), 0x0B);
+    assert_eq!(cpu.memory.get_byte(0xD023), 0x0F);
+    assert_eq!(cpu.memory.get_byte(0xD016), 0xD8, "MCM bit must be set");
+    for address in 0xD800..=0xDBFF {
+        assert_eq!(
+            cpu.memory.get_byte(address),
+            0x09,
+            "color RAM ${address:04X} should select multicolor with foreground white"
         );
     }
     Ok(())
@@ -1313,7 +1362,8 @@ fn full_runtime_application_has_expected_primitives_without_interpreter_state() 
 
     for label in [
         "engine__init:",
-        "engine__set_palette4:",
+        "engine__set_palette_single:",
+        "engine__set_palette_multicolor:",
         "engine__stream__init:",
         "engine__play_stream:",
         "engine__frame__play_n:",

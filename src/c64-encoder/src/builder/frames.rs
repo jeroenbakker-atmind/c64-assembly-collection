@@ -1,11 +1,15 @@
-use crate::encoder::writer::Writer;
-use crate::encoder::Encoder;
+use crate::{
+    charmap::encoding::CharEncoding,
+    encoder::{writer::Writer, Encoder},
+};
 
 use super::frame::FrameBuilder;
 
 #[derive(Debug, Default, Clone)]
 pub struct EncodedFrames {
     pub frames: Vec<FrameBuilder>,
+    /// Charset encoding used by charset update commands in this stream.
+    pub char_encoding: CharEncoding,
 }
 
 impl EncodedFrames {

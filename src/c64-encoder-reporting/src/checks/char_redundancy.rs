@@ -1,6 +1,10 @@
 use std::collections::{HashMap, HashSet};
 
-use c64_encoder::{builder::frames::EncodedFrames, charmap::encoding::encode_char, command::Command};
+use c64_encoder::{
+    builder::frames::EncodedFrames,
+    charmap::encoding::{decode_char, decode_char_1x2, encode_char, encode_char_1x2},
+    command::Command,
+};
 
 /// Charset-upload churn in one act's final stream.
 #[derive(Debug, Clone, Default)]
@@ -20,26 +24,26 @@ pub struct CharRedundancyStats {
 impl CharRedundancyStats {
     /// Walk the final stream and classify every charset upload against the charset state it sees.
     ///
-    /// The comparison is on the encoded 16-bit glyph value, because that is what is actually
-    /// written to charset memory. The decoder starts with an all-zero charset.
+    /// The comparison is on the canonical decoded glyph value, because that is what is
+    /// actually written to charset memory. The decoder starts with an all-zero charset.
     pub fn scan(demo: &EncodedFrames) -> Self {
         let mut stats = Self::default();
-        let mut charset = [0_u16; 256];
-        let mut resident = HashMap::<u16, HashSet<usize>>::new();
+        let mut charset = [0_u64; 256];
+        let mut resident = HashMap::<u64, HashSet<usize>>::new();
         for slot in 0..256 {
             resident.entry(0).or_default().insert(slot);
         }
-        let mut uploaded_glyphs = HashSet::<u16>::new();
+        let mut uploaded_glyphs = HashSet::<u64>::new();
 
         for frame in &demo.frames {
             for command in &frame.commands {
-                let uploads: Vec<(usize, u16, usize)> = match command {
+                let uploads: Vec<(usize, u64, usize)> = match command {
                     Command::UpdateCharsU16Encoded(update) => {
                         stats.command_overhead_bytes += 1;
                         update
                             .chars
                             .iter()
-                            .map(|update| (update.char as usize, encode_char(update.data), 3))
+                            .map(|update| (update.char as usize, decode_char(encode_char(update.data)), 3))
                             .collect()
                     }
                     Command::UpdateCharsRangedU16Encoded(update) => {
@@ -49,7 +53,25 @@ impl CharRedundancyStats {
                             .chars
                             .iter()
                             .enumerate()
-                            .map(|(index, update)| (offset + index, encode_char(update.data), 2))
+                            .map(|(index, update)| (offset + index, decode_char(encode_char(update.data)), 2))
+                            .collect()
+                    }
+                    Command::UpdateChars1x2Encoded(update) => {
+                        stats.command_overhead_bytes += 1;
+                        update
+                            .chars
+                            .iter()
+                            .map(|update| (update.char as usize, decode_char_1x2(encode_char_1x2(update.data)), 5))
+                            .collect()
+                    }
+                    Command::UpdateCharsRanged1x2Encoded(update) => {
+                        stats.command_overhead_bytes += 2;
+                        let offset = update.offset as usize;
+                        update
+                            .chars
+                            .iter()
+                            .enumerate()
+                            .map(|(index, update)| (offset + index, decode_char_1x2(encode_char_1x2(update.data)), 4))
                             .collect()
                     }
                     _ => continue,

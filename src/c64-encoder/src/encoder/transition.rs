@@ -7,13 +7,16 @@
 use std::collections::{BTreeSet, HashMap};
 
 use crate::{
+    charmap::encoding::CharEncoding,
     command::{
         clear_screen_chars::ClearScreenChars,
         partial_update_text_mode::PartialUpdateTextModeScreen,
         set_border_color::SetBorderColor,
         set_palette4::SetPalette4,
         update_chars::{UpdateChar, UpdateCharsU16Encoded},
+        update_chars_1x2::{UpdateChar1x2, UpdateChars1x2Encoded},
         update_chars_ranged::{UpdateCharRanged, UpdateCharsRangedU16Encoded},
+        update_chars_ranged_1x2::{UpdateCharRanged1x2, UpdateCharsRanged1x2Encoded},
         update_screen_blocks::{BlockKind, UpdateScreenBlocks, SCREEN_CHARS, SCREEN_HEIGHT, SCREEN_WIDTH},
         update_screen_chars_rle::UpdateScreenCharsRLE,
         update_text_mode_screen::UpdateTextModeScreen,
@@ -40,6 +43,11 @@ pub struct Bridge {
 
 /// Returns `None` when no single-frame bridge can safely change the charset.
 pub fn build_bridge(from: &FrameState, to: &FrameState) -> Option<Bridge> {
+    build_bridge_with_encoding(from, to, CharEncoding::TwoByTwo)
+}
+
+/// Like [`build_bridge`], but emits charset updates using `encoding`.
+pub fn build_bridge_with_encoding(from: &FrameState, to: &FrameState, encoding: CharEncoding) -> Option<Bridge> {
     let changed = changed_slots(&from.charset, &to.charset);
     let from_used = used_slots(&from.screen);
     let to_used = used_slots(&to.screen);
@@ -53,7 +61,7 @@ pub fn build_bridge(from: &FrameState, to: &FrameState) -> Option<Bridge> {
     };
 
     let (screen_commands, _) = choose_best_text_mode_update(&from.screen, &to.screen, true, false);
-    let charset_commands = charset_commands(&from.charset, &to.charset);
+    let charset_commands = charset_commands_with_encoding(&from.charset, &to.charset, encoding);
 
     let mut commands = Vec::new();
     append_palette_delta(&mut commands, from, to);
@@ -80,6 +88,11 @@ pub fn native_frame_is_safe(from: &FrameState, to: &FrameState) -> bool {
 
 /// State-independent entry used when no bridge is safe.
 pub fn build_absolute_entry(target: &FrameState) -> Vec<Command> {
+    build_absolute_entry_with_encoding(target, CharEncoding::TwoByTwo)
+}
+
+/// Like [`build_absolute_entry`], but emits charset updates using `encoding`.
+pub fn build_absolute_entry_with_encoding(target: &FrameState, encoding: CharEncoding) -> Vec<Command> {
     let mut commands = Vec::new();
     if let Some(palette) = target.palette {
         commands.push(Command::SetPalette4(SetPalette4 { palette }));
@@ -88,23 +101,7 @@ pub fn build_absolute_entry(target: &FrameState) -> Vec<Command> {
         commands.push(Command::SetBorderColor(SetBorderColor { color: border }));
     }
     commands.push(Command::ClearScreenChars(ClearScreenChars { screen_char: 0 }));
-
-    // 256 glyphs do not fit in one ranged command: 255 + 1.
-    commands.push(Command::UpdateCharsRangedU16Encoded(UpdateCharsRangedU16Encoded {
-        offset: 0,
-        chars: (0..255)
-            .map(|slot| UpdateCharRanged {
-                data: target.charset[slot],
-            })
-            .collect(),
-    }));
-    commands.push(Command::UpdateCharsRangedU16Encoded(UpdateCharsRangedU16Encoded {
-        offset: 255,
-        chars: vec![UpdateCharRanged {
-            data: target.charset[255],
-        }],
-    }));
-
+    commands.extend(full_charset_update(&target.charset, encoding));
     commands.push(Command::UpdateTextModeScreen(UpdateTextModeScreen {
         chars: target.screen,
     }));
@@ -145,7 +142,12 @@ fn append_palette_delta(commands: &mut Vec<Command>, from: &FrameState, to: &Fra
 /// Emit update commands that write every glyph in `to` that differs from
 /// `from`. Each command carries at most 255 glyphs.
 pub fn charset_commands(from: &[u64; 256], to: &[u64; 256]) -> Vec<Command> {
-    choose_best_charset_delta(from, to).0
+    charset_commands_with_encoding(from, to, CharEncoding::TwoByTwo)
+}
+
+/// Like [`charset_commands`], but emits charset updates using `encoding`.
+pub fn charset_commands_with_encoding(from: &[u64; 256], to: &[u64; 256], encoding: CharEncoding) -> Vec<Command> {
+    choose_best_charset_delta(from, to, encoding).0
 }
 
 /// Existing screen-update candidates only. Used as the baseline and for the
@@ -272,18 +274,36 @@ pub fn choose_best_charset_update(
     from_charset: &[u64],
     to_charset: &[u64],
     allow_partial_updates: bool,
+    allow_clear_and_update: bool,
+) -> (Vec<Command>, usize) {
+    choose_best_charset_update_with_encoding(
+        from_charset,
+        to_charset,
+        allow_partial_updates,
+        allow_clear_and_update,
+        CharEncoding::TwoByTwo,
+    )
+}
+
+/// Like [`choose_best_charset_update`], but emits charset updates using
+/// `encoding`.
+pub fn choose_best_charset_update_with_encoding(
+    from_charset: &[u64],
+    to_charset: &[u64],
+    allow_partial_updates: bool,
     _allow_clear_and_update: bool,
+    encoding: CharEncoding,
 ) -> (Vec<Command>, usize) {
     if allow_partial_updates {
-        return choose_best_charset_delta(from_charset, to_charset);
+        return choose_best_charset_delta(from_charset, to_charset, encoding);
     }
 
-    let commands = full_charset_update(to_charset);
+    let commands = full_charset_update(to_charset, encoding);
     let size = byte_size(&commands);
     (commands, size)
 }
 
-fn full_charset_update(to_charset: &[u64]) -> Vec<Command> {
+fn full_charset_update(to_charset: &[u64], encoding: CharEncoding) -> Vec<Command> {
     assert!(
         to_charset.len() <= 256,
         "a text-mode charset has at most 256 slots, got {}",
@@ -293,13 +313,23 @@ fn full_charset_update(to_charset: &[u64]) -> Vec<Command> {
         .chunks(255)
         .enumerate()
         .map(|(chunk_index, chunk)| {
-            Command::UpdateCharsRangedU16Encoded(UpdateCharsRangedU16Encoded {
-                offset: (chunk_index * 255) as u8,
-                chars: chunk
-                    .iter()
-                    .map(|char| UpdateCharRanged { data: *char })
-                    .collect::<Vec<UpdateCharRanged>>(),
-            })
+            let offset = (chunk_index * 255) as u8;
+            match encoding {
+                CharEncoding::TwoByTwo => Command::UpdateCharsRangedU16Encoded(UpdateCharsRangedU16Encoded {
+                    offset,
+                    chars: chunk
+                        .iter()
+                        .map(|char| UpdateCharRanged { data: *char })
+                        .collect::<Vec<UpdateCharRanged>>(),
+                }),
+                CharEncoding::OneByTwo => Command::UpdateCharsRanged1x2Encoded(UpdateCharsRanged1x2Encoded {
+                    offset,
+                    chars: chunk
+                        .iter()
+                        .map(|char| UpdateCharRanged1x2 { data: *char })
+                        .collect::<Vec<UpdateCharRanged1x2>>(),
+                }),
+            }
         })
         .collect()
 }
@@ -322,20 +352,33 @@ struct CharsetDeltaTrace {
 /// changed charset slots.
 ///
 /// With command opcode and header bytes included:
-/// - indexed command: `2 + 3 * glyphs`
-/// - ranged command: `3 + 2 * slot_count`
+/// - 2x2 (U16): indexed `2 + 3 * glyphs`, ranged `3 + 2 * slot_count`
+/// - 1x2 (four row bytes): indexed `2 + 5 * glyphs`, ranged `3 + 4 * slot_count`
 ///
 /// A ranged command may also overwrite unchanged slots with their current
 /// values. That is safe and lets it bridge small gaps between changed slots.
 /// The DP partitions changed slots in ascending order into indexed entries and
 /// ranged spans (at most 255 slots per ranged command), so hybrid solutions are
 /// found exactly.
-fn choose_best_charset_delta(from_charset: &[u64], to_charset: &[u64]) -> (Vec<Command>, usize) {
+fn choose_best_charset_delta(
+    from_charset: &[u64],
+    to_charset: &[u64],
+    encoding: CharEncoding,
+) -> (Vec<Command>, usize) {
     assert!(
         to_charset.len() <= 256,
         "a text-mode charset has at most 256 slots, got {}",
         to_charset.len()
     );
+
+    let indexed_entry_size = match encoding {
+        CharEncoding::TwoByTwo => 3,
+        CharEncoding::OneByTwo => 5,
+    };
+    let ranged_entry_size = match encoding {
+        CharEncoding::TwoByTwo => 2,
+        CharEncoding::OneByTwo => 4,
+    };
 
     let changed = to_charset
         .iter()
@@ -374,7 +417,7 @@ fn choose_best_charset_delta(from_charset: &[u64], to_charset: &[u64]) -> (Vec<C
                     break;
                 }
                 let next = end + 1;
-                let next_cost = current + 3 + 2 * slot_count;
+                let next_cost = current + 3 + ranged_entry_size * slot_count;
                 let best = if used_indexed {
                     &mut cost_with_indexed[next]
                 } else {
@@ -398,7 +441,7 @@ fn choose_best_charset_delta(from_charset: &[u64], to_charset: &[u64]) -> (Vec<C
             // Index this glyph. Indexed glyphs share one command header (two
             // bytes), which is accounted for once when selecting the result.
             let next = start + 1;
-            let next_cost = current + 3;
+            let next_cost = current + indexed_entry_size;
             if next_cost < cost_with_indexed[next] {
                 cost_with_indexed[next] = next_cost;
                 trace_with_indexed[next] = Some(CharsetDeltaTrace {
@@ -440,41 +483,89 @@ fn choose_best_charset_delta(from_charset: &[u64], to_charset: &[u64]) -> (Vec<C
         match action {
             CharsetDeltaAction::Indexed => {
                 let (slot, data) = changed[start];
-                indexed_entries.push(UpdateChar { char: slot as u8, data });
+                indexed_entries.push((slot as u8, data));
             }
             CharsetDeltaAction::Ranged(end) => {
                 let start_slot = changed[start].0;
                 let end_slot = changed[end - 1].0;
-                ranged_commands.push(Command::UpdateCharsRangedU16Encoded(UpdateCharsRangedU16Encoded {
-                    offset: start_slot as u8,
-                    chars: to_charset[start_slot..=end_slot]
-                        .iter()
-                        .map(|data| UpdateCharRanged { data: *data })
-                        .collect(),
-                }));
+                let command = match encoding {
+                    CharEncoding::TwoByTwo => Command::UpdateCharsRangedU16Encoded(UpdateCharsRangedU16Encoded {
+                        offset: start_slot as u8,
+                        chars: to_charset[start_slot..=end_slot]
+                            .iter()
+                            .map(|data| UpdateCharRanged { data: *data })
+                            .collect(),
+                    }),
+                    CharEncoding::OneByTwo => Command::UpdateCharsRanged1x2Encoded(UpdateCharsRanged1x2Encoded {
+                        offset: start_slot as u8,
+                        chars: to_charset[start_slot..=end_slot]
+                            .iter()
+                            .map(|data| UpdateCharRanged1x2 { data: *data })
+                            .collect(),
+                    }),
+                };
+                ranged_commands.push(command);
             }
         }
     }
 
     let mut commands = ranged_commands;
     for chunk in indexed_entries.chunks(255) {
-        commands.push(Command::UpdateCharsU16Encoded(UpdateCharsU16Encoded {
-            chars: chunk.to_vec(),
-        }));
+        let command = match encoding {
+            CharEncoding::TwoByTwo => Command::UpdateCharsU16Encoded(UpdateCharsU16Encoded {
+                chars: chunk
+                    .iter()
+                    .map(|(char, data)| UpdateChar {
+                        char: *char,
+                        data: *data,
+                    })
+                    .collect(),
+            }),
+            CharEncoding::OneByTwo => Command::UpdateChars1x2Encoded(UpdateChars1x2Encoded {
+                chars: chunk
+                    .iter()
+                    .map(|(char, data)| UpdateChar1x2 {
+                        char: *char,
+                        data: *data,
+                    })
+                    .collect(),
+            }),
+        };
+        commands.push(command);
     }
 
     let changed_slots = changed.iter().map(|(slot, _)| *slot).collect::<Vec<_>>();
-    debug_assert_eq!(best_cost, charset_delta_cost_for_changed_slots(&changed_slots));
+    debug_assert_eq!(
+        best_cost,
+        charset_delta_cost_for_changed_slots_with_encoding(&changed_slots, encoding)
+    );
     debug_assert_eq!(byte_size(&commands), best_cost);
     (commands, best_cost)
 }
 
 /// Minimum encoded size for changing the given sorted charset slots, using the
 /// same indexed/ranged packing rules as [`choose_best_charset_delta`].
+#[cfg(test)]
 pub(crate) fn charset_delta_cost_for_changed_slots(changed_slots: &[usize]) -> usize {
+    charset_delta_cost_for_changed_slots_with_encoding(changed_slots, CharEncoding::TwoByTwo)
+}
+
+pub(crate) fn charset_delta_cost_for_changed_slots_with_encoding(
+    changed_slots: &[usize],
+    encoding: CharEncoding,
+) -> usize {
     if changed_slots.is_empty() {
         return 0;
     }
+
+    let indexed_entry_size = match encoding {
+        CharEncoding::TwoByTwo => 3,
+        CharEncoding::OneByTwo => 5,
+    };
+    let ranged_entry_size = match encoding {
+        CharEncoding::TwoByTwo => 2,
+        CharEncoding::OneByTwo => 4,
+    };
 
     const INF: isize = isize::MAX / 4;
     let mut cost_without_indexed = 0_isize;
@@ -485,7 +576,7 @@ pub(crate) fn charset_delta_cost_for_changed_slots(changed_slots: &[usize]) -> u
     let mut best_positive_with = INF;
 
     for &position in changed_slots {
-        let offset = 2 * position as isize;
+        let offset = ranged_entry_size as isize * position as isize;
         // Make the DP state after the previous slots available as the start of
         // a ranged span ending at this or a later changed slot.
         if cost_without_indexed < INF {
@@ -516,12 +607,12 @@ pub(crate) fn charset_delta_cost_for_changed_slots(changed_slots: &[usize]) -> u
         } else {
             best_all_with
         };
-        let range_cost = 5 + 2 * position as isize;
+        let range_cost = (3 + ranged_entry_size) as isize + ranged_entry_size as isize * position as isize;
         let next_without = best_without.saturating_add(range_cost).min(INF);
         let next_with = best_with
             .saturating_add(range_cost)
-            .min(cost_without_indexed.saturating_add(3))
-            .min(cost_with_indexed.saturating_add(3))
+            .min(cost_without_indexed.saturating_add(indexed_entry_size as isize))
+            .min(cost_with_indexed.saturating_add(indexed_entry_size as isize))
             .min(INF);
 
         cost_without_indexed = next_without;
@@ -555,6 +646,22 @@ mod tests {
                         charset[update.offset as usize + index] = entry.data;
                     }
                 }
+                Command::UpdateChars1x2Encoded(update) => {
+                    assert!(update.chars.len() <= 255);
+                    for entry in &update.chars {
+                        charset[entry.char as usize] = crate::charmap::encoding::decode_char_1x2(
+                            crate::charmap::encoding::encode_char_1x2(entry.data),
+                        );
+                    }
+                }
+                Command::UpdateCharsRanged1x2Encoded(update) => {
+                    assert!(update.chars.len() <= 255);
+                    for (index, entry) in update.chars.iter().enumerate() {
+                        charset[update.offset as usize + index] = crate::charmap::encoding::decode_char_1x2(
+                            crate::charmap::encoding::encode_char_1x2(entry.data),
+                        );
+                    }
+                }
                 other => panic!("unexpected charset command: {other:?}"),
             }
         }
@@ -577,7 +684,7 @@ mod tests {
         }
         to[250] = 0x1122_3344_5566_7788;
 
-        let (commands, cost) = choose_best_charset_delta(&from, &to);
+        let (commands, cost) = choose_best_charset_delta(&from, &to, CharEncoding::TwoByTwo);
         let indexed = commands
             .iter()
             .filter(|command| matches!(command, Command::UpdateCharsU16Encoded(_)))
@@ -612,7 +719,7 @@ mod tests {
         let mut endpoints = from.clone();
         endpoints[0] ^= 0xFFFF_FFFF_FFFF_FFFF;
         endpoints[255] ^= 0xAAAA_AAAA_AAAA_AAAA;
-        let (commands, cost) = choose_best_charset_delta(&from, &endpoints);
+        let (commands, cost) = choose_best_charset_delta(&from, &endpoints, CharEncoding::TwoByTwo);
         assert_eq!(cost, 8);
         assert_eq!(byte_size(&commands), cost);
         assert_eq!(apply_charset_commands(&from, &commands), endpoints);
@@ -622,7 +729,7 @@ mod tests {
         for slot in 0..255 {
             first_run[slot] ^= 0x1111_2222_3333_4444;
         }
-        let (commands, cost) = choose_best_charset_delta(&from, &first_run);
+        let (commands, cost) = choose_best_charset_delta(&from, &first_run, CharEncoding::TwoByTwo);
         assert_eq!(cost, 3 + 2 * 255);
         assert_eq!(commands.len(), 1);
         assert_eq!(apply_charset_commands(&from, &commands), first_run);
@@ -632,7 +739,7 @@ mod tests {
             .iter()
             .map(|value| value ^ 0x0F0F_0F0F_0F0F_0F0F)
             .collect::<Vec<_>>();
-        let (commands, cost) = choose_best_charset_delta(&from, &all_changed);
+        let (commands, cost) = choose_best_charset_delta(&from, &all_changed, CharEncoding::TwoByTwo);
         assert_eq!(cost, 2 * 3 + 2 * 256);
         assert!(commands.len() >= 2);
         for command in &commands {
@@ -645,6 +752,83 @@ mod tests {
         assert_eq!(block_count(&commands), 256);
         assert_eq!(byte_size(&commands), cost);
         assert_eq!(apply_charset_commands(&from, &commands), all_changed);
+    }
+
+    #[test]
+    fn charset_delta_uses_1x2_command_sizes_and_round_trips_multicolor_rows() {
+        let from = filled_charset();
+        let duplicate_rows = |rows: [u8; 4]| -> u64 {
+            rows.into_iter().fold(0_u64, |glyph, row| {
+                (glyph << 16) | (u64::from(row) << 8) | u64::from(row)
+            })
+        };
+        let mut to = from.clone();
+        for slot in 10..=20 {
+            let seed = (slot as u32).wrapping_mul(0x9E37_79B9);
+            to[slot] = duplicate_rows(seed.to_le_bytes());
+        }
+        to[250] = duplicate_rows([0x12, 0x34, 0x56, 0x78]);
+
+        let (commands, cost) = choose_best_charset_delta(&from, &to, CharEncoding::OneByTwo);
+        assert_eq!(byte_size(&commands), cost);
+        // Hybrid: range 10..=20 costs 3 + 4 * 11 = 47, indexed slot 250 costs
+        // 5; indexed command header costs 2.
+        assert_eq!(cost, 47 + 5 + 2);
+        assert!(commands
+            .iter()
+            .any(|command| matches!(command, Command::UpdateCharsRanged1x2Encoded(_))));
+        assert!(commands
+            .iter()
+            .any(|command| matches!(command, Command::UpdateChars1x2Encoded(_))));
+        assert_eq!(apply_charset_commands(&from, &commands), to);
+        assert_eq!(
+            charset_delta_cost_for_changed_slots_with_encoding(
+                &(10..=20).chain([250]).collect::<Vec<_>>(),
+                CharEncoding::OneByTwo
+            ),
+            cost
+        );
+    }
+
+    #[test]
+    fn bridge_uses_1x2_commands_for_multicolor_resources() {
+        let from = FrameState {
+            charset: [0; 256],
+            screen: [0; SCREEN_CHARS],
+            palette: None,
+            border: None,
+        };
+        let mut to = from.clone();
+        to.charset[3] = 0x1122_3344_5566_7788;
+        to.screen[0] = 3;
+
+        let bridge = build_bridge_with_encoding(&from, &to, CharEncoding::OneByTwo).unwrap();
+        assert!(bridge.commands.iter().any(|command| matches!(
+            command,
+            Command::UpdateChars1x2Encoded(_) | Command::UpdateCharsRanged1x2Encoded(_)
+        )));
+        assert!(!bridge.commands.iter().any(|command| matches!(
+            command,
+            Command::UpdateCharsU16Encoded(_) | Command::UpdateCharsRangedU16Encoded(_)
+        )));
+    }
+
+    #[test]
+    fn absolute_entry_uses_1x2_commands_for_multicolor_resources() {
+        let target = FrameState {
+            charset: [0; 256],
+            screen: [0; SCREEN_CHARS],
+            palette: None,
+            border: None,
+        };
+        let commands = build_absolute_entry_with_encoding(&target, CharEncoding::OneByTwo);
+        assert!(commands
+            .iter()
+            .any(|command| matches!(command, Command::UpdateCharsRanged1x2Encoded(_))));
+        assert!(!commands.iter().any(|command| matches!(
+            command,
+            Command::UpdateCharsU16Encoded(_) | Command::UpdateCharsRangedU16Encoded(_)
+        )));
     }
 
     fn block_count(commands: &[Command]) -> usize {
@@ -690,7 +874,7 @@ mod tests {
             for &slot in &changed_slots {
                 to[slot] ^= 0x8000_0000_0000_0001 + slot as u64;
             }
-            let (commands, cost) = choose_best_charset_delta(&from, &to);
+            let (commands, cost) = choose_best_charset_delta(&from, &to, CharEncoding::TwoByTwo);
             assert_eq!(byte_size(&commands), cost, "changed slots {changed_slots:?}");
             assert_eq!(
                 charset_delta_cost_for_changed_slots(&changed_slots),

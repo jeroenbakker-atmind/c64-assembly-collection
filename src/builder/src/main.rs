@@ -1,7 +1,7 @@
 use std::{fmt, path::Path};
 
 use c64_colors::colors::Color;
-use c64_encoder::intro::{Condition, Intro, IntroError};
+use c64_encoder::intro::{Condition, Intro, IntroError, ResourceMode};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 enum Resource {
@@ -24,13 +24,24 @@ fn build_dev_disk() -> Result<(), IntroError> {
     Intro::new("intro_main")
         .drive_ready_refreshes(20)
         .allow_absolute_entry(true)
-        .resource(Resource::Loading, "resources/render/loading/")
-        .resource(Resource::Act1, "resources/render/001/")
-        .resource(Resource::Act2, "resources/render/002/")
+        .resource(Resource::Loading, "resources/render/loading/", ResourceMode::BlackWhite)
+        .resource(
+            Resource::Act1,
+            "resources/render/001/",
+            ResourceMode::BlackWhiteBayer2x2,
+        )
+        .resource(
+            Resource::Act2,
+            "resources/render/002/",
+            ResourceMode::BlackWhite,
+        )
         .script(|resources, script| {
             let loading_animation = resources.get(Resource::Loading)?;
             let act1 = resources.get(Resource::Act1)?;
             let act2 = resources.get(Resource::Act2)?;
+
+            // Loading and Act 1 are black and white single-colour text.
+            script.palette(Color::Black, Color::White);
 
             script.load(loading_animation);
             script.wait_loaded();
@@ -42,10 +53,9 @@ fn build_dev_disk() -> Result<(), IntroError> {
             script.repeat_until(Condition::LoadComplete, |body| {
                 body.play(loading_animation);
             });
-            // The loading animation keeps the BASIC palette. Switch to the
-            // intro palette as a separate script element before Act 1 starts.
-            script.set_palette([Color::Black, Color::White, Color::DarkGrey, Color::Grey]);
             script.play(act1);
+            // Act 2 uses a four-shade greyscale multicolour palette.
+            script.palette_multicolor(Color::Black, Color::DarkGrey, Color::LightGrey, Color::White);
             script.play(act2);
             Ok(())
         })?

@@ -4,9 +4,10 @@ use std::fmt;
 use c64::create_disk::MasteredRange;
 
 use crate::builder::frames::EncodedFrames;
+use crate::charmap::encoding::CharEncoding;
 use crate::command::{goto::GotoFrame, Command};
 use crate::encoder::{
-    transition::{build_absolute_entry, build_bridge, native_frame_is_safe},
+    transition::{build_absolute_entry_with_encoding, build_bridge_with_encoding, native_frame_is_safe},
     Encoder,
 };
 use crate::evaluator::{evaluate_records, split_frame_records};
@@ -322,6 +323,27 @@ impl MasterPlanner {
         last_frame: u16,
         encoded_bytes: Vec<u8>,
     ) -> Result<ResourceId, PlanError> {
+        self.add_frame_resource_with_encoding(
+            name,
+            act,
+            first_frame,
+            last_frame,
+            encoded_bytes,
+            CharEncoding::TwoByTwo,
+        )
+    }
+
+    /// Add a frame resource together with the charset encoding its native
+    /// records and generated bridges use.
+    pub fn add_frame_resource_with_encoding(
+        &mut self,
+        name: impl Into<String>,
+        act: u32,
+        first_frame: u16,
+        last_frame: u16,
+        encoded_bytes: Vec<u8>,
+        char_encoding: CharEncoding,
+    ) -> Result<ResourceId, PlanError> {
         let name = name.into();
         self.check_name(&name)?;
         if last_frame < first_frame {
@@ -372,6 +394,7 @@ impl MasterPlanner {
             slot: Some(slot),
             slot_count: required_slots as u8,
             frame_source: Some(frame_source),
+            char_encoding,
         };
         let id = resource.id;
         self.resources.push(resource);
@@ -405,6 +428,7 @@ impl MasterPlanner {
             slot: None,
             slot_count: 0,
             frame_source: None,
+            char_encoding: CharEncoding::TwoByTwo,
         };
         let id = resource.id;
         self.resources.push(resource);
@@ -444,7 +468,14 @@ impl MasterPlanner {
             encoded_bytes.extend_from_slice(&bytes);
         }
 
-        self.add_frame_resource(name, act, 1, frames.frames.len() as u16, encoded_bytes)
+        self.add_frame_resource_with_encoding(
+            name,
+            act,
+            1,
+            frames.frames.len() as u16,
+            encoded_bytes,
+            frames.char_encoding,
+        )
     }
 
     pub fn id(&self, name: &str) -> Result<ResourceId, PlanError> {
@@ -682,7 +713,7 @@ impl MasterPlanner {
 
         let input_record = if let Some(from) = predecessor {
             native_frame_is_safe(target_input, target_output)
-                .then(|| build_bridge(from, target_input))
+                .then(|| build_bridge_with_encoding(from, target_input, target.char_encoding))
                 .flatten()
                 .map(|bridge| {
                     encode_entry_record(&bridge.commands, Some(&layout.records[index]), key.target, next_offset)
@@ -692,7 +723,7 @@ impl MasterPlanner {
         };
 
         let output_record = if let Some(from) = predecessor {
-            build_bridge(from, target_output)
+            build_bridge_with_encoding(from, target_output, target.char_encoding)
                 .map(|bridge| encode_entry_record(&bridge.commands, None, key.target, next_offset))
         } else {
             None
@@ -737,7 +768,7 @@ impl MasterPlanner {
                     if !self.config.allow_absolute_entry {
                         return Err(unsafe_entry(key, "either strategy"));
                     }
-                    let bridge = build_absolute_entry(target_output);
+                    let bridge = build_absolute_entry_with_encoding(target_output, target.char_encoding);
                     GeneratedEntry {
                         bytes: encode_entry_record(&bridge, None, key.target, next_offset),
                         strategy: BridgeStrategy::Absolute,
@@ -1215,7 +1246,8 @@ fn allocate_slots_in_steps(
             SequenceStep::Init
             | SequenceStep::WaitLoaded
             | SequenceStep::WaitRefreshes(_)
-            | SequenceStep::SetPalette(_)
+            | SequenceStep::SetPalette { .. }
+            | SequenceStep::SetPaletteMulticolor { .. }
             | SequenceStep::End => {}
         }
     }

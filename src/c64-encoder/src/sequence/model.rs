@@ -48,13 +48,25 @@ pub enum SequenceStep {
         entry: EntryMode,
     },
     WaitRefreshes(u8),
-    /// Set the text-mode palette at this script point. Top-level only.
+    /// Set the single-colour text palette at this script point. Top-level only.
     ///
-    /// `palette[0]` becomes the background and border colour;
-    /// `palette[1]` becomes the character colour written to colour RAM.
-    /// The last two entries are kept in the four-colour palette model but
-    /// are not displayed by the text-mode renderer.
-    SetPalette([Color; 4]),
+    /// `background` becomes the background and border colour; `foreground`
+    /// fills colour RAM. VIC-II multicolour mode is cleared.
+    SetPalette {
+        background: Color,
+        foreground: Color,
+    },
+    /// Set the four-colour multicolour palette and enable multicolour mode.
+    ///
+    /// `background`, `color1`, and `color2` become `$D021`..`$D023`;
+    /// `foreground` fills colour RAM with bit 3 set and must be in 0..=7.
+    /// Top-level only.
+    SetPaletteMulticolor {
+        background: Color,
+        color1: Color,
+        color2: Color,
+        foreground: Color,
+    },
     RepeatCount {
         count: u16,
         /// First pass, analysed from the state before the loop.
@@ -138,8 +150,18 @@ impl Sequence {
         self
     }
 
-    pub fn set_palette(mut self, palette: [Color; 4]) -> Self {
-        self.steps.push(SequenceStep::SetPalette(palette));
+    pub fn palette(mut self, background: Color, foreground: Color) -> Self {
+        self.steps.push(SequenceStep::SetPalette { background, foreground });
+        self
+    }
+
+    pub fn palette_multicolor(mut self, background: Color, color1: Color, color2: Color, foreground: Color) -> Self {
+        self.steps.push(SequenceStep::SetPaletteMulticolor {
+            background,
+            color1,
+            color2,
+            foreground,
+        });
         self
     }
 

@@ -4,15 +4,16 @@ use c64_colors::colors::Color;
 use state::State;
 
 use crate::{
-    charmap::encoding::decode_char,
+    charmap::encoding::{decode_char, decode_char_1x2},
     command::{
         update_screen_blocks::{try_decode_block_payload, BlockKind},
         update_screen_chars_rle::{
             RLE_MASK_AUTO_INCREMENT, RLE_MASK_BITS, RLE_MASK_SKIP_VALUES, RLE_MASK_UPDATE_VALUES,
             RLE_MASK_UPDATE_WITH_SINGLE_VALUE,
         },
-        CLEAR_SCREEN_CHAR, GOTO, PARTIAL_UPDATE_TEXT_MODE_SCREEN, SET_BORDER_COLOR, SET_PALETTE4,
-        UPDATE_CHARS_RANGED_U16, UPDATE_CHARS_U16, UPDATE_SCREEN_CHARS_RLE, UPDATE_TEXT_MODE_SCREEN,
+        CLEAR_SCREEN_CHAR, GOTO, PARTIAL_UPDATE_TEXT_MODE_SCREEN, SET_BORDER_COLOR, SET_PALETTE4, UPDATE_CHARS_1X2,
+        UPDATE_CHARS_RANGED_1X2, UPDATE_CHARS_RANGED_U16, UPDATE_CHARS_U16, UPDATE_SCREEN_CHARS_RLE,
+        UPDATE_TEXT_MODE_SCREEN,
     },
 };
 
@@ -190,6 +191,24 @@ fn decode_command(
                     .update_char(offset.wrapping_add(char_index as u8), decode_char(encoded_char));
             }
         }
+        UPDATE_CHARS_1X2 => {
+            let num_chars = read_u8(bytes, current_ptr)?;
+            for _ in 0..count_from_u8(num_chars) {
+                let char = read_u8(bytes, current_ptr)?;
+                let encoded_char = read_u32(bytes, current_ptr)?;
+                state.charset.update_char(char, decode_char_1x2(encoded_char));
+            }
+        }
+        UPDATE_CHARS_RANGED_1X2 => {
+            let num_chars = read_u8(bytes, current_ptr)?;
+            let offset = read_u8(bytes, current_ptr)?;
+            for char_index in 0..count_from_u8(num_chars) {
+                let encoded_char = read_u32(bytes, current_ptr)?;
+                state
+                    .charset
+                    .update_char(offset.wrapping_add(char_index as u8), decode_char_1x2(encoded_char));
+            }
+        }
         UPDATE_TEXT_MODE_SCREEN => {
             for cell in state.text_screen.screen_chars.iter_mut() {
                 *cell = read_u8(bytes, current_ptr)?;
@@ -306,4 +325,12 @@ fn read_u8(demo_bytes: &[u8], current_ptr: &mut usize) -> Result<u8, EvalError> 
 
 fn read_u16(demo_bytes: &[u8], current_ptr: &mut usize) -> Result<u16, EvalError> {
     Ok(read_u8(demo_bytes, current_ptr)? as u16 | (read_u8(demo_bytes, current_ptr)? as u16) * 256)
+}
+
+fn read_u32(demo_bytes: &[u8], current_ptr: &mut usize) -> Result<u32, EvalError> {
+    let mut value = 0_u32;
+    for shift in [0, 8, 16, 24] {
+        value |= u32::from(read_u8(demo_bytes, current_ptr)?) << shift;
+    }
+    Ok(value)
 }

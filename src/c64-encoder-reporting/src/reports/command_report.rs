@@ -5,7 +5,8 @@ use c64_encoder::{
     builder::frames::EncodedFrames,
     command::{
         update_screen_blocks::BlockKind, CLEAR_SCREEN_CHAR, PARTIAL_UPDATE_TEXT_MODE_SCREEN, SET_BORDER_COLOR,
-        SET_PALETTE4, UPDATE_CHARS_RANGED_U16, UPDATE_CHARS_U16, UPDATE_SCREEN_CHARS_RLE, UPDATE_TEXT_MODE_SCREEN,
+        SET_PALETTE4, UPDATE_CHARS_1X2, UPDATE_CHARS_RANGED_1X2, UPDATE_CHARS_RANGED_U16, UPDATE_CHARS_U16,
+        UPDATE_SCREEN_CHARS_RLE, UPDATE_TEXT_MODE_SCREEN,
     },
     encoder::Encoder,
 };
@@ -73,6 +74,8 @@ fn command_catalog() -> Vec<(u8, String)> {
         (SET_BORDER_COLOR, "set_border_color".to_string()),
         (UPDATE_CHARS_U16, "update_chars_u16".to_string()),
         (UPDATE_CHARS_RANGED_U16, "update_chars_ranged_u16".to_string()),
+        (UPDATE_CHARS_1X2, "update_chars_1x2".to_string()),
+        (UPDATE_CHARS_RANGED_1X2, "update_chars_ranged_1x2".to_string()),
         (UPDATE_TEXT_MODE_SCREEN, "full".to_string()),
         (PARTIAL_UPDATE_TEXT_MODE_SCREEN, "partial".to_string()),
         (UPDATE_SCREEN_CHARS_RLE, "rle".to_string()),

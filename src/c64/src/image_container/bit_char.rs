@@ -73,6 +73,40 @@ impl BitCharImage {
         *char = *char | bit_mask;
     }
 
+    fn get_multicolor_mask(&self, x: usize, y: usize) -> (usize, u64, u32) {
+        let char_x = x / 4;
+        let char_y = y / 8;
+        let local_x = x % 4;
+        let local_y = y % 8;
+        let shift = 62 - local_y * 8 - local_x * 2;
+        let index = char_y * self.width + char_x;
+        (index, 0b11_u64 << shift, shift as u32)
+    }
+
+    /// Set one VIC-II multicolor text pixel.
+    ///
+    /// Multicolor characters contain four double-width pixels per row, so the
+    /// logical raster is 4 pixels per character and 8 rows per character. Each
+    /// pixel is stored as two bits, left to right from the most significant bit.
+    pub fn set_multicolor_pixel(&mut self, x: usize, y: usize, value: u8) {
+        assert!(value < 4, "multicolor pixel value must be in 0..=3");
+        let char_x = x / 4;
+        let char_y = y / 8;
+        assert!(char_x < self.width && char_y < self.height);
+        let (index, mask, shift) = self.get_multicolor_mask(x, y);
+        let char = &mut self.chars[index];
+        *char = (*char & !mask) | ((value as u64) << shift);
+    }
+
+    /// Read one VIC-II multicolor text pixel as a two-bit colour index.
+    pub fn get_multicolor_pixel(&self, x: usize, y: usize) -> u8 {
+        let char_x = x / 4;
+        let char_y = y / 8;
+        assert!(char_x < self.width && char_y < self.height);
+        let (index, mask, shift) = self.get_multicolor_mask(x, y);
+        ((self.chars[index] & mask) >> shift) as u8
+    }
+
     pub fn all_unique_chars(&self) -> HashSet<u64> {
         let mut uniques = HashSet::<u64>::new();
         uniques.extend(self.chars.iter());

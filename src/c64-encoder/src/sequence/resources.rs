@@ -1,5 +1,7 @@
 use std::collections::BTreeMap;
 
+use crate::charmap::encoding::CharEncoding;
+
 pub use crate::evaluator::state::FrameState;
 
 /// Stable numeric resource identifier used by the emitted sequence.
@@ -147,6 +149,8 @@ pub struct DiskResource {
     pub slot_count: u8,
     /// Parsed native layout and generated entries for frame resources.
     pub frame_source: Option<FrameSource>,
+    /// Charset encoding used when generating bridge commands into this resource.
+    pub char_encoding: CharEncoding,
 }
 
 impl DiskResource {

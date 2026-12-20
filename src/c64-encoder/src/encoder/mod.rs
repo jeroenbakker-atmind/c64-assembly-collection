@@ -24,6 +24,21 @@ impl Encoder for u16 {
     }
 }
 
+impl Encoder for u32 {
+    fn byte_size(&self) -> usize {
+        size_of::<u32>()
+    }
+
+    // NOTE: stores in 6502 endian (LOW, ..., HIGH)
+    fn encode<'a>(&self, encoded_data: &'a mut [u8]) -> &'a mut [u8] {
+        encoded_data[0] = (*self & 0xFF) as u8;
+        encoded_data[1] = ((*self >> 8) & 0xFF) as u8;
+        encoded_data[2] = ((*self >> 16) & 0xFF) as u8;
+        encoded_data[3] = ((*self >> 24) & 0xFF) as u8;
+        &mut encoded_data[size_of::<u32>()..]
+    }
+}
+
 impl Encoder for u8 {
     fn byte_size(&self) -> usize {
         size_of::<u8>()

@@ -230,11 +230,25 @@ impl<'a> SequenceEmitter<'a> {
                 SequenceStep::WaitRefreshes(refreshes) => {
                     builder.lda_imm(*refreshes).jsr_addr("engine__refresh__wait_n");
                 }
-                SequenceStep::SetPalette(palette) => {
+                SequenceStep::SetPalette { background, foreground } => {
                     builder
-                        .lda_imm(u8::from(palette[0]))
-                        .ldx_imm(u8::from(palette[1]))
-                        .jsr_addr("engine__set_palette4");
+                        .lda_imm(u8::from(*background))
+                        .ldx_imm(u8::from(*foreground))
+                        .jsr_addr("engine__set_palette_single");
+                }
+                SequenceStep::SetPaletteMulticolor {
+                    background,
+                    color1,
+                    color2,
+                    foreground,
+                } => {
+                    builder
+                        .lda_imm(u8::from(*foreground))
+                        .sta_addr("PALETTE_FOREGROUND")
+                        .lda_imm(u8::from(*background))
+                        .ldx_imm(u8::from(*color1))
+                        .ldy_imm(u8::from(*color2))
+                        .jsr_addr("engine__set_palette_multicolor");
                 }
                 SequenceStep::RepeatCount { count, prelude, body } => {
                     if *count == 0 {
@@ -475,10 +489,23 @@ impl<'a> SequenceEmitter<'a> {
                     lines.push(format!("    lda #{refreshes}"));
                     lines.push("    jsr engine__refresh__wait_n".to_string());
                 }
-                SequenceStep::SetPalette(palette) => {
-                    lines.push(format!("    lda #${:02X}", u8::from(palette[0])));
-                    lines.push(format!("    ldx #${:02X}", u8::from(palette[1])));
-                    lines.push("    jsr engine__set_palette4".to_string());
+                SequenceStep::SetPalette { background, foreground } => {
+                    lines.push(format!("    lda #${:02X}", u8::from(*background)));
+                    lines.push(format!("    ldx #${:02X}", u8::from(*foreground)));
+                    lines.push("    jsr engine__set_palette_single".to_string());
+                }
+                SequenceStep::SetPaletteMulticolor {
+                    background,
+                    color1,
+                    color2,
+                    foreground,
+                } => {
+                    lines.push(format!("    lda #${:02X}", u8::from(*foreground)));
+                    lines.push("    sta PALETTE_FOREGROUND".to_string());
+                    lines.push(format!("    lda #${:02X}", u8::from(*background)));
+                    lines.push(format!("    ldx #${:02X}", u8::from(*color1)));
+                    lines.push(format!("    ldy #${:02X}", u8::from(*color2)));
+                    lines.push("    jsr engine__set_palette_multicolor".to_string());
                 }
                 SequenceStep::RepeatCount { count, prelude, body } => {
                     if *count == 0 {
@@ -686,10 +713,22 @@ fn validate_steps(steps: &[SequenceStep], active: &mut Option<ResourceId>, in_lo
                     ));
                 }
             }
-            SequenceStep::SetPalette(_) => {
+            SequenceStep::SetPalette { .. } => {
                 if in_loop {
                     return Err(EmitError::Validation(
                         "SetPalette must not appear in a loop body".to_string(),
+                    ));
+                }
+            }
+            SequenceStep::SetPaletteMulticolor { foreground, .. } => {
+                if in_loop {
+                    return Err(EmitError::Validation(
+                        "SetPaletteMulticolor must not appear in a loop body".to_string(),
+                    ));
+                }
+                if u8::from(*foreground) > 7 {
+                    return Err(EmitError::Validation(
+                        "SetPaletteMulticolor foreground must be a colour in 0..=7".to_string(),
                     ));
                 }
             }

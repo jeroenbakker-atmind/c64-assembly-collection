@@ -6,13 +6,18 @@ use std::{
 
 use crate::{
     builder::{frame::FrameBuilder, frames::EncodedFrames},
+    charmap::encoding::CharEncoding,
     command::{
         update_chars::{UpdateChar, UpdateCharsU16Encoded},
+        update_chars_1x2::{UpdateChar1x2, UpdateChars1x2Encoded},
         update_text_mode_screen::UpdateTextModeScreen,
         Command,
     },
     encoder::{
-        transition::{charset_delta_cost_for_changed_slots, choose_best_charset_update, choose_best_text_mode_update},
+        transition::{
+            charset_delta_cost_for_changed_slots_with_encoding, choose_best_charset_update_with_encoding,
+            choose_best_text_mode_update,
+        },
         Encoder,
     },
     evaluator::state::TextScreen,
@@ -22,9 +27,56 @@ use c64::{
         bit_char::{BitCharImage, BitEncodedChar},
         image_sequence::ImageSequence,
     },
-    image_converter::{DitheredText, ImageConverter},
+    image_converter::{DitheredText, DitheringMode, ImageConverter, MulticolorText},
     image_io::read_png::try_read_png,
 };
+
+/// How a frame resource's greyscale image data is interpreted by the VIC-II.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ResourceMode {
+    /// Single-colour text mode, bright pixels above 127.
+    BlackWhite,
+    /// Single-colour text mode with 2x2 ordered dithering.
+    BlackWhiteBayer2x2,
+    /// Single-colour text mode with 4x4 ordered dithering.
+    BlackWhiteBayer4x4,
+    /// Multicolour text mode with four luminance levels.
+    Multicolor,
+    /// Multicolour text mode with 2x2 ordered dithering.
+    MulticolorBayer2x2,
+    /// Multicolour text mode with 4x4 ordered dithering.
+    MulticolorBayer4x4,
+}
+
+impl ResourceMode {
+    pub fn is_multicolor(self) -> bool {
+        matches!(
+            self,
+            ResourceMode::Multicolor | ResourceMode::MulticolorBayer2x2 | ResourceMode::MulticolorBayer4x4
+        )
+    }
+
+    fn dithering(self) -> DitheringMode {
+        match self {
+            ResourceMode::BlackWhite | ResourceMode::Multicolor => DitheringMode::None,
+            ResourceMode::BlackWhiteBayer2x2 | ResourceMode::MulticolorBayer2x2 => DitheringMode::Bayer2x2,
+            ResourceMode::BlackWhiteBayer4x4 | ResourceMode::MulticolorBayer4x4 => DitheringMode::Bayer4x4,
+        }
+    }
+}
+
+impl fmt::Display for ResourceMode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            ResourceMode::BlackWhite => "black-and-white",
+            ResourceMode::BlackWhiteBayer2x2 => "black-and-white Bayer 2x2",
+            ResourceMode::BlackWhiteBayer4x4 => "black-and-white Bayer 4x4",
+            ResourceMode::Multicolor => "multicolour",
+            ResourceMode::MulticolorBayer2x2 => "multicolour Bayer 2x2",
+            ResourceMode::MulticolorBayer4x4 => "multicolour Bayer 4x4",
+        })
+    }
+}
 
 /// One playback request made by the intro script for a frame resource.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -43,10 +95,11 @@ pub struct ResourceUsage {
 /// `resources/render/loading/`.
 ///
 /// Frame PNGs must be numbered contiguously starting at either `0` or `1`.
-/// Frames may be 320x200 or 160x100; 160x100 frames are box-filter rescaled to
-/// 320x200 during encoding. The definition only records the ordered frame
-/// paths and frame count. PNG decoding and encoding happen later, once the
-/// intro script is known.
+/// Single-colour modes accept 320x200 or 160x100 frames; 160x100 frames are
+/// box-filter rescaled to 320x200 during encoding. Multicolour modes require
+/// exactly 160x100 frames. The definition only records the ordered frame paths
+/// and frame count. PNG decoding and encoding happen later, once the intro
+/// script is known.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RenderResource {
     path: PathBuf,
@@ -160,6 +213,12 @@ pub enum RenderResourceError {
         width: usize,
         height: usize,
     },
+    InvalidFrameSizeForMode {
+        path: PathBuf,
+        width: usize,
+        height: usize,
+        mode: ResourceMode,
+    },
     NoStrategyFound,
 }
 
@@ -201,6 +260,16 @@ impl fmt::Display for RenderResourceError {
                 "frame {} is {width}x{height}; only 320x200 and 160x100 images are supported",
                 path.display()
             ),
+            RenderResourceError::InvalidFrameSizeForMode {
+                path,
+                width,
+                height,
+                mode,
+            } => write!(
+                f,
+                "frame {} is {width}x{height}; {mode} requires 160x100 images",
+                path.display()
+            ),
             RenderResourceError::NoStrategyFound => write!(f, "no encoding strategy produced a resource"),
         }
     }
@@ -227,11 +296,13 @@ pub struct EncodedRenderResource {
 /// Load and encode one rendered frame directory.
 ///
 /// The encoded stream contains screen and charset updates only; the intro
-/// script owns the palette. `usage` describes how the intro script plays the
-/// resource. Strategy selection is still resource-local; the argument is the
-/// seam for script-dependent encoding.
+/// script owns the palette and VIC-II mode switch. `mode` selects how each
+/// greyscale frame is interpreted. `usage` describes how the intro script plays
+/// the resource. Strategy selection is still resource-local; the argument is
+/// the seam for script-dependent encoding.
 pub fn encode_render_resource(
     resource: &RenderResource,
+    mode: ResourceMode,
     _usage: &ResourceUsage,
 ) -> Result<EncodedRenderResource, RenderResourceError> {
     let mut images = ImageSequence::<BitCharImage>::new();
@@ -240,24 +311,46 @@ pub fn encode_render_resource(
             path: frame_path.clone(),
             source,
         })?;
-        if !matches!((image.width, image.height), (320, 200) | (160, 100)) {
+        if mode.is_multicolor() {
+            if (image.width, image.height) != (160, 100) {
+                return Err(RenderResourceError::InvalidFrameSizeForMode {
+                    path: frame_path.clone(),
+                    width: image.width,
+                    height: image.height,
+                    mode,
+                });
+            }
+        } else if !matches!((image.width, image.height), (320, 200) | (160, 100)) {
             return Err(RenderResourceError::InvalidFrameSize {
                 path: frame_path.clone(),
                 width: image.width,
                 height: image.height,
             });
         }
-        images.push(DitheredText {}.convert(&image));
+        let converted = if mode.is_multicolor() {
+            MulticolorText::new(mode.dithering()).convert(&image)
+        } else {
+            DitheredText::new(mode.dithering()).convert(&image)
+        };
+        images.push(converted);
     }
 
+    let char_encoding = if mode.is_multicolor() {
+        CharEncoding::OneByTwo
+    } else {
+        CharEncoding::TwoByTwo
+    };
     let possible_strategies = Strategy::all_possible_strategies(&images);
     let mut best_frames = None;
     let mut best_size = usize::MAX;
     let mut best_strategy_name = "";
     for strategy in possible_strategies {
         let name = strategy.name();
-        let mut encoded = EncodedFrames::default();
-        for frame in strategy.build_frames(&images) {
+        let mut encoded = EncodedFrames {
+            char_encoding,
+            ..EncodedFrames::default()
+        };
+        for frame in strategy.build_frames_with_encoding(&images, char_encoding) {
             encoded.frame(frame);
         }
         let solution_size = encoded.byte_size();
@@ -309,11 +402,20 @@ impl Strategy {
         }
     }
 
+    #[cfg(test)]
     fn build_frames(&self, images: &ImageSequence<BitCharImage>) -> Vec<FrameBuilder> {
+        self.build_frames_with_encoding(images, CharEncoding::TwoByTwo)
+    }
+
+    fn build_frames_with_encoding(
+        &self,
+        images: &ImageSequence<BitCharImage>,
+        encoding: CharEncoding,
+    ) -> Vec<FrameBuilder> {
         match self {
-            Strategy::Initial => build_frames_initial(images),
-            Strategy::OneCharmap => build_frames_one_charmap(images),
-            Strategy::StaticWithDynamicCharset => build_frames_static_with_dynamic_charset(images),
+            Strategy::Initial => build_frames_initial(images, encoding),
+            Strategy::OneCharmap => build_frames_one_charmap(images, encoding),
+            Strategy::StaticWithDynamicCharset => build_frames_static_with_dynamic_charset(images, encoding),
         }
     }
 }
@@ -326,7 +428,7 @@ struct GlyphSegment {
     last_use_frame: usize,
 }
 
-fn build_frames_initial(images: &ImageSequence<BitCharImage>) -> Vec<FrameBuilder> {
+fn build_frames_initial(images: &ImageSequence<BitCharImage>, encoding: CharEncoding) -> Vec<FrameBuilder> {
     if images.len() == 0 {
         return Vec::new();
     }
@@ -485,7 +587,7 @@ fn build_frames_initial(images: &ImageSequence<BitCharImage>) -> Vec<FrameBuilde
                         let mut positions = sorted_positions.clone();
                         positions.push(candidate);
                         positions.sort_unstable();
-                        let cost = charset_delta_cost_for_changed_slots(&positions);
+                        let cost = charset_delta_cost_for_changed_slots_with_encoding(&positions, encoding);
                         if cost < best_cost {
                             best_cost = cost;
                             best_index = index;
@@ -526,7 +628,7 @@ fn build_frames_initial(images: &ImageSequence<BitCharImage>) -> Vec<FrameBuilde
                 .collect::<Vec<_>>()
         })
         .collect::<Vec<_>>();
-    let logical_to_physical = optimize_charset_slot_order(&changed_logical_slots, slot_count);
+    let logical_to_physical = optimize_charset_slot_order(&changed_logical_slots, slot_count, encoding);
 
     let mut glyph_logical_slot = HashMap::<BitEncodedChar, u8>::with_capacity(slot_count);
     let mut screen_per_frame = Vec::<UpdateTextModeScreen>::with_capacity(frame_count);
@@ -564,11 +666,13 @@ fn build_frames_initial(images: &ImageSequence<BitCharImage>) -> Vec<FrameBuilde
         let mut demo_frame = FrameBuilder::default();
         if frame == 1 {
             let from_charset = vec![0_u64; to_charset.len()];
-            let (commands, _) = choose_best_charset_update(&from_charset, to_charset, false, false);
+            let (commands, _) =
+                choose_best_charset_update_with_encoding(&from_charset, to_charset, false, false, encoding);
             demo_frame.extend(&commands);
         } else {
             let from_charset = &charmap_per_frame[frame_index - 1];
-            let (commands, _) = choose_best_charset_update(from_charset, to_charset, true, false);
+            let (commands, _) =
+                choose_best_charset_update_with_encoding(from_charset, to_charset, true, false, encoding);
             demo_frame.extend(&commands);
         }
 
@@ -609,7 +713,7 @@ fn build_frames_initial(images: &ImageSequence<BitCharImage>) -> Vec<FrameBuilde
     result
 }
 
-fn optimize_charset_slot_order(changed_per_frame: &[Vec<usize>], slot_count: usize) -> Vec<u8> {
+fn optimize_charset_slot_order(changed_per_frame: &[Vec<usize>], slot_count: usize, encoding: CharEncoding) -> Vec<u8> {
     let frame_sets = changed_per_frame
         .iter()
         .filter(|changed| !changed.is_empty())
@@ -634,7 +738,7 @@ fn optimize_charset_slot_order(changed_per_frame: &[Vec<usize>], slot_count: usi
             buffer.clear();
             buffer.extend(changed.iter().map(|slot| position_of_logical[*slot]));
             buffer.sort_unstable();
-            charset_delta_cost_for_changed_slots(&buffer)
+            charset_delta_cost_for_changed_slots_with_encoding(&buffer, encoding)
         })
         .collect::<Vec<_>>();
 
@@ -692,7 +796,7 @@ fn optimize_charset_slot_order(changed_per_frame: &[Vec<usize>], slot_count: usi
                         buffer.push(position);
                     }
                     buffer.sort_unstable();
-                    let new_cost = charset_delta_cost_for_changed_slots(&buffer);
+                    let new_cost = charset_delta_cost_for_changed_slots_with_encoding(&buffer, encoding);
                     delta += new_cost as isize - old_cost as isize;
                 }
                 if delta < best_delta {
@@ -742,7 +846,7 @@ fn optimize_charset_slot_order(changed_per_frame: &[Vec<usize>], slot_count: usi
             buffer.clear();
             buffer.extend(changed.iter().map(|slot| position_of_logical[*slot]));
             buffer.sort_unstable();
-            frame_costs[frame_index] = charset_delta_cost_for_changed_slots(&buffer);
+            frame_costs[frame_index] = charset_delta_cost_for_changed_slots_with_encoding(&buffer, encoding);
         }
     }
 
@@ -755,7 +859,7 @@ fn optimize_charset_slot_order(changed_per_frame: &[Vec<usize>], slot_count: usi
         })
 }
 
-fn build_frames_one_charmap(images: &ImageSequence<BitCharImage>) -> Vec<FrameBuilder> {
+fn build_frames_one_charmap(images: &ImageSequence<BitCharImage>, encoding: CharEncoding) -> Vec<FrameBuilder> {
     let mut result = vec![];
 
     let chars = images.all_unique_chars();
@@ -780,7 +884,8 @@ fn build_frames_one_charmap(images: &ImageSequence<BitCharImage>) -> Vec<FrameBu
         if frame == 1 {
             let (commands, _) =
                 choose_best_text_mode_update(&text_screen.screen_chars, &new_text_screen.screen_chars, false, true);
-            let update_charmap_commands = choose_best_charset_update(&charmap, &charmap, false, true).0;
+            let update_charmap_commands =
+                choose_best_charset_update_with_encoding(&charmap, &charmap, false, true, encoding).0;
 
             frame_builder.extend(&update_charmap_commands);
             frame_builder.extend(&commands);
@@ -797,7 +902,10 @@ fn build_frames_one_charmap(images: &ImageSequence<BitCharImage>) -> Vec<FrameBu
     result
 }
 
-fn build_frames_static_with_dynamic_charset(images: &ImageSequence<BitCharImage>) -> Vec<FrameBuilder> {
+fn build_frames_static_with_dynamic_charset(
+    images: &ImageSequence<BitCharImage>,
+    encoding: CharEncoding,
+) -> Vec<FrameBuilder> {
     let mut result = vec![];
     let (static_offsets, static_chars) = images.all_static_offsets_and_chars();
     // build the screen chars.
@@ -826,7 +934,7 @@ fn build_frames_static_with_dynamic_charset(images: &ImageSequence<BitCharImage>
 
     let (initial_commands, _) =
         choose_best_text_mode_update(&text_screen.screen_chars, &text_screen.screen_chars, false, true);
-    let update_charmap_commands = choose_best_charset_update(&charmap, &charmap, false, true).0;
+    let update_charmap_commands = choose_best_charset_update_with_encoding(&charmap, &charmap, false, true, encoding).0;
 
     for (index, image) in images.iter().enumerate() {
         let mut frame_builder = FrameBuilder::default();
@@ -853,9 +961,21 @@ fn build_frames_static_with_dynamic_charset(images: &ImageSequence<BitCharImage>
                 });
             }
             if !char_updates.is_empty() {
-                frame_builder.push(Command::UpdateCharsU16Encoded(UpdateCharsU16Encoded {
-                    chars: char_updates.clone(),
-                }));
+                let command = match encoding {
+                    CharEncoding::TwoByTwo => Command::UpdateCharsU16Encoded(UpdateCharsU16Encoded {
+                        chars: char_updates.clone(),
+                    }),
+                    CharEncoding::OneByTwo => Command::UpdateChars1x2Encoded(UpdateChars1x2Encoded {
+                        chars: char_updates
+                            .iter()
+                            .map(|update| UpdateChar1x2 {
+                                char: update.char,
+                                data: update.data,
+                            })
+                            .collect(),
+                    }),
+                };
+                frame_builder.push(command);
             }
         }
 
@@ -1012,7 +1132,7 @@ mod tests {
         });
 
         let resource = RenderResource::from_path(&path).unwrap();
-        let encoded = encode_render_resource(&resource, &ResourceUsage::default()).unwrap();
+        let encoded = encode_render_resource(&resource, ResourceMode::BlackWhite, &ResourceUsage::default()).unwrap();
         assert_eq!(encoded.frames.frames.len(), 3);
 
         fs::remove_dir_all(path).unwrap();
@@ -1034,12 +1154,137 @@ mod tests {
 
         let low_resource = RenderResource::from_path(&low).unwrap();
         let high_resource = RenderResource::from_path(&high).unwrap();
-        let low_encoded = encode_render_resource(&low_resource, &ResourceUsage::default()).unwrap();
-        let high_encoded = encode_render_resource(&high_resource, &ResourceUsage::default()).unwrap();
-        assert_eq!(low_encoded.frames.build(), high_encoded.frames.build());
+        for mode in [
+            ResourceMode::BlackWhite,
+            ResourceMode::BlackWhiteBayer2x2,
+            ResourceMode::BlackWhiteBayer4x4,
+        ] {
+            let low_encoded = encode_render_resource(&low_resource, mode, &ResourceUsage::default()).unwrap();
+            let high_encoded = encode_render_resource(&high_resource, mode, &ResourceUsage::default()).unwrap();
+            assert_eq!(low_encoded.frames.build(), high_encoded.frames.build(), "{mode}");
+        }
 
         fs::remove_dir_all(low).unwrap();
         fs::remove_dir_all(high).unwrap();
+    }
+
+    #[test]
+    fn multicolor_glyphs_round_trip_through_all_charset_strategies() {
+        let duplicate_rows = |rows: [u8; 4]| -> u64 {
+            rows.into_iter().fold(0_u64, |glyph, row| {
+                (glyph << 16) | (u64::from(row) << 8) | u64::from(row)
+            })
+        };
+        let glyphs = (0..200_u64)
+            .map(|index| {
+                let seed = index
+                    .wrapping_mul(0x9E37_79B9_7F4A_7C15)
+                    .rotate_left((index % 32) as u32);
+                duplicate_rows([
+                    (seed >> 56) as u8,
+                    (seed >> 48) as u8,
+                    (seed >> 40) as u8,
+                    (seed >> 32) as u8,
+                ])
+            })
+            .collect::<Vec<_>>();
+        let mut first = BitCharImage::new(40, 25);
+        first.chars = (0..1000).map(|index| glyphs[(index * 37) % glyphs.len()]).collect();
+        let mut second = BitCharImage::new(40, 25);
+        second.chars = first.chars.clone();
+        second.chars[999] = glyphs[0].rotate_left(16);
+
+        let mut images = ImageSequence::<BitCharImage>::new();
+        images.push(first);
+        images.push(second);
+
+        let strategies = Strategy::all_possible_strategies(&images);
+        assert_eq!(strategies.len(), 3);
+        for strategy in strategies {
+            let frames = strategy.build_frames_with_encoding(&images, CharEncoding::OneByTwo);
+            assert_eq!(frames.len(), 2);
+            let records = frames.iter().map(FrameBuilder::frame_record_bytes).collect::<Vec<_>>();
+            let states = crate::evaluator::evaluate_records(&records).unwrap();
+            let last = states.last().unwrap();
+            for (offset, expected) in images.images[1].chars.iter().enumerate() {
+                let screen_char = last.text_screen.screen_chars[offset];
+                assert_eq!(
+                    last.charset.glyph(screen_char),
+                    *expected,
+                    "{} lost multicolor glyph at cell {offset}",
+                    strategy.name()
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn multicolor_resources_encode_with_1x2_commands_and_round_trip() {
+        use crate::command::Command;
+
+        let path = temp_dir("multicolor-roundtrip");
+        for frame in [1usize, 2usize] {
+            write_test_png(&path.join(format!("{frame:04}.png")), 160, 100, |x, y| {
+                let mut value = ((x / 32 + y / 32) % 4) * 85;
+                if frame == 2 && x < 32 && y < 32 {
+                    value = 255 - value;
+                }
+                SRGB::from_rgb(value as u8, value as u8, value as u8)
+            });
+        }
+        let resource = RenderResource::from_path(&path).unwrap();
+        let source_images = resource
+            .frame_paths
+            .iter()
+            .map(|path| crate::render_resource::try_read_png(path).unwrap())
+            .collect::<Vec<_>>();
+
+        for mode in [
+            ResourceMode::Multicolor,
+            ResourceMode::MulticolorBayer2x2,
+            ResourceMode::MulticolorBayer4x4,
+        ] {
+            let encoded = encode_render_resource(&resource, mode, &ResourceUsage::default()).unwrap();
+            assert_eq!(encoded.frames.char_encoding, CharEncoding::OneByTwo);
+            let mut saw_1x2 = false;
+            for frame in &encoded.frames.frames {
+                for command in &frame.commands {
+                    assert!(
+                        !matches!(
+                            command,
+                            Command::UpdateCharsU16Encoded(_) | Command::UpdateCharsRangedU16Encoded(_)
+                        ),
+                        "{mode} emitted a 2x2 charset command"
+                    );
+                    if matches!(
+                        command,
+                        Command::UpdateChars1x2Encoded(_) | Command::UpdateCharsRanged1x2Encoded(_)
+                    ) {
+                        saw_1x2 = true;
+                    }
+                }
+            }
+            assert!(saw_1x2, "{mode} did not emit a 1x2 charset command");
+
+            let expected = source_images
+                .iter()
+                .map(|image| MulticolorText::new(mode.dithering()).convert(image))
+                .collect::<Vec<_>>();
+            let bytes = encoded.frames.build();
+            let states = crate::evaluator::evaluate(&bytes);
+            assert_eq!(states.len(), expected.len() + 1);
+            let last = states.last().unwrap();
+            for (offset, expected_glyph) in expected[1].chars.iter().enumerate() {
+                let screen_char = last.text_screen.screen_chars[offset];
+                assert_eq!(
+                    last.charset.glyph(screen_char),
+                    *expected_glyph,
+                    "{mode} lost multicolor glyph at cell {offset}"
+                );
+            }
+        }
+
+        fs::remove_dir_all(path).unwrap();
     }
 
     #[test]
@@ -1048,7 +1293,7 @@ mod tests {
         write_test_png(&path.join("0001.png"), 320, 100, |_, _| SRGB::from_rgb(0, 0, 0));
 
         let resource = RenderResource::from_path(&path).unwrap();
-        let error = encode_render_resource(&resource, &ResourceUsage::default()).unwrap_err();
+        let error = encode_render_resource(&resource, ResourceMode::BlackWhite, &ResourceUsage::default()).unwrap_err();
         match error {
             RenderResourceError::InvalidFrameSize {
                 path: frame_path,
@@ -1065,12 +1310,43 @@ mod tests {
     }
 
     #[test]
+    fn multicolor_modes_require_160x100_frames() {
+        let path = temp_dir("multicolor-size");
+        write_test_png(&path.join("0001.png"), 320, 200, |_, _| SRGB::from_rgb(0, 0, 0));
+
+        let resource = RenderResource::from_path(&path).unwrap();
+        let error =
+            encode_render_resource(&resource, ResourceMode::MulticolorBayer2x2, &ResourceUsage::default()).unwrap_err();
+        match error {
+            RenderResourceError::InvalidFrameSizeForMode {
+                path: frame_path,
+                width,
+                height,
+                mode,
+            } => {
+                assert_eq!(frame_path, path.join("0001.png"));
+                assert_eq!((width, height), (320, 200));
+                assert_eq!(mode, ResourceMode::MulticolorBayer2x2);
+            }
+            other => panic!("unexpected error: {other}"),
+        }
+
+        write_test_png(&path.join("0001.png"), 160, 100, |_, _| SRGB::from_rgb(0, 0, 0));
+        let resource = RenderResource::from_path(&path).unwrap();
+        let encoded =
+            encode_render_resource(&resource, ResourceMode::MulticolorBayer2x2, &ResourceUsage::default()).unwrap();
+        assert_eq!(encoded.frames.frames.len(), 1);
+
+        fs::remove_dir_all(path).unwrap();
+    }
+
+    #[test]
     fn encoding_reports_invalid_png_frames() {
         let path = temp_dir("decode");
         fs::write(path.join("0001.png"), b"not a png").unwrap();
 
         let resource = RenderResource::from_path(&path).unwrap();
-        let error = encode_render_resource(&resource, &ResourceUsage::default()).unwrap_err();
+        let error = encode_render_resource(&resource, ResourceMode::BlackWhite, &ResourceUsage::default()).unwrap_err();
         match error {
             RenderResourceError::DecodeFrame { path: frame_path, .. } => {
                 assert_eq!(frame_path, path.join("0001.png"));

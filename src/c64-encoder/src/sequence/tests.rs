@@ -5,9 +5,11 @@ use c64_colors::colors::Color;
 
 use crate::{
     builder::{frame::FrameBuilder, frames::EncodedFrames},
+    charmap::encoding::{decode_char_1x2, CharEncoding},
     command::{
         update_chars::{UpdateChar, UpdateCharsU16Encoded},
-        GOTO,
+        update_chars_ranged_1x2::{UpdateCharRanged1x2, UpdateCharsRanged1x2Encoded},
+        Command, GOTO, UPDATE_CHARS_1X2, UPDATE_CHARS_RANGED_1X2, UPDATE_CHARS_RANGED_U16, UPDATE_CHARS_U16,
     },
     sequence::{BridgeStrategy, EntryKey, EntryMode, PlanError, Predecessor, SequenceStep, TransitionStrategy},
 };
@@ -220,16 +222,17 @@ fn validation_rejects_loading_inside_a_repeat() {
 
 #[test]
 fn validation_rejects_palette_inside_a_repeat() {
-    let palette = [Color::Black, Color::White, Color::DarkGrey, Color::Grey];
     let counted = Sequence::new("bad")
         .init()
-        .repeat_count(2, |body| body.set_palette(palette))
+        .repeat_count(2, |body| body.palette(Color::Black, Color::White))
         .end();
     assert!(SequenceEmitter::validate(&counted).is_err());
 
     let until = Sequence::new("bad")
         .init()
-        .repeat_until(Condition::DiskTurned, |body| body.set_palette(palette))
+        .repeat_until(Condition::DiskTurned, |body| {
+            body.palette_multicolor(Color::Black, Color::DarkGrey, Color::LightGrey, Color::White)
+        })
         .end();
     assert!(SequenceEmitter::validate(&until).is_err());
 }
@@ -237,18 +240,40 @@ fn validation_rejects_palette_inside_a_repeat() {
 #[test]
 fn palette_step_emits_expected_runtime_call() {
     let plan = example_plan();
-    let palette = [Color::Black, Color::White, Color::DarkGrey, Color::Grey];
     let sequence = Sequence::new("palette")
         .init()
-        .set_palette(palette)
+        .palette(Color::Black, Color::White)
         .play(plan.id("act1_p0"), 0, 10)
         .end();
 
     let text = SequenceEmitter::new(&plan).emit_asm_text(&sequence).unwrap();
-    assert!(text.contains("    lda #$00\n    ldx #$01\n    jsr engine__set_palette4"));
+    assert!(text.contains("    lda #$00\n    ldx #$01\n    jsr engine__set_palette_single"));
 
     let instructions = SequenceEmitter::new(&plan).emit(&sequence).unwrap();
-    assert!(jsr_targets(&instructions).contains(&"engine__set_palette4".to_string()));
+    assert!(jsr_targets(&instructions).contains(&"engine__set_palette_single".to_string()));
+}
+
+#[test]
+fn multicolor_palette_step_emits_expected_runtime_call_and_validates_foreground() {
+    let plan = example_plan();
+    let sequence = Sequence::new("palette")
+        .init()
+        .palette_multicolor(Color::Black, Color::DarkGrey, Color::LightGrey, Color::White)
+        .play(plan.id("act1_p0"), 0, 10)
+        .end();
+
+    let text = SequenceEmitter::new(&plan).emit_asm_text(&sequence).unwrap();
+    assert!(text.contains(
+        "    lda #$01\n    sta PALETTE_FOREGROUND\n    lda #$00\n    ldx #$0B\n    ldy #$0F\n    jsr engine__set_palette_multicolor"
+    ));
+    let instructions = SequenceEmitter::new(&plan).emit(&sequence).unwrap();
+    assert!(jsr_targets(&instructions).contains(&"engine__set_palette_multicolor".to_string()));
+
+    let invalid = Sequence::new("bad")
+        .init()
+        .palette_multicolor(Color::Black, Color::DarkGrey, Color::LightGrey, Color::Grey)
+        .end();
+    assert!(SequenceEmitter::validate(&invalid).is_err());
 }
 
 #[test]
@@ -835,14 +860,13 @@ fn demo_with_slot_zero_glyph(glyph: u64) -> EncodedFrames {
 fn planning_and_resolution_ignore_palette_steps() {
     let mut planner = MasterPlanner::with_defaults().unwrap();
     let id = planner.add_encoded_frames(1, "a", &demo_with_border_colors(3)).unwrap();
-    let palette = [Color::Black, Color::White, Color::DarkGrey, Color::Grey];
     let mut sequence = Sequence::new("intro")
         .init()
-        .set_palette(palette)
+        .palette(Color::Black, Color::White)
         .load(id)
         .wait_loaded()
         .play(id, 0, 3)
-        .set_palette([Color::LightBlue, Color::Blue, Color::DarkGrey, Color::Grey])
+        .palette_multicolor(Color::LightBlue, Color::Blue, Color::DarkGrey, Color::Yellow)
         .play(id, 0, 1)
         .end();
 
@@ -1135,6 +1159,55 @@ fn unsafe_bridge_fails_or_falls_back_to_an_absolute_entry() {
     assert_eq!(plan.entries.len(), 1);
     assert_eq!(plan.entries[0].strategy, BridgeStrategy::Absolute);
     assert_eq!(plan.entries[0].from, Predecessor::Frame { resource: 1, frame: 1 });
+}
+
+#[test]
+fn encoded_frames_1x2_encoding_reaches_generated_bridges() {
+    let make_demo = |rows: [u8; 4]| {
+        let mut demo = EncodedFrames {
+            char_encoding: CharEncoding::OneByTwo,
+            ..EncodedFrames::default()
+        };
+        demo.frame(
+            FrameBuilder::default()
+                .push(Command::UpdateCharsRanged1x2Encoded(UpdateCharsRanged1x2Encoded {
+                    offset: 0,
+                    chars: vec![UpdateCharRanged1x2 {
+                        data: decode_char_1x2(u32::from_le_bytes(rows)),
+                    }],
+                }))
+                .build(),
+        );
+        demo
+    };
+    let demo_a = make_demo([0x22, 0x44, 0x66, 0x88]);
+    let demo_b = make_demo([0x99, 0xAA, 0xBB, 0xCC]);
+    let native_len = demo_a.frames[0].frame_record_bytes().len();
+
+    let mut planner = MasterPlanner::with_defaults().unwrap();
+    planner.config.allow_absolute_entry = true;
+    let a = planner.add_encoded_frames(1, "a", &demo_a).unwrap();
+    let b = planner.add_encoded_frames(2, "b", &demo_b).unwrap();
+    assert_eq!(planner.resource(a).unwrap().char_encoding, CharEncoding::OneByTwo);
+
+    // Slot 0 is visible on both screens, so the a -> b transition needs the
+    // absolute entry fallback, which must also use 1x2 charset commands.
+    let mut sequence = Sequence::new("intro")
+        .init()
+        .load(b)
+        .wait_loaded()
+        .play(b, 0, 1)
+        .load(a)
+        .wait_loaded()
+        .play(a, 0, 1)
+        .end();
+    planner.finalize_resources(&mut sequence).unwrap();
+    let entry_bytes = &planner.resource(a).unwrap().encoded_bytes[native_len..];
+    assert!(!entry_bytes.is_empty());
+    assert!(entry_bytes.contains(&UPDATE_CHARS_RANGED_1X2));
+    assert!(!entry_bytes.contains(&UPDATE_CHARS_1X2));
+    assert!(!entry_bytes.contains(&UPDATE_CHARS_RANGED_U16));
+    assert!(!entry_bytes.contains(&UPDATE_CHARS_U16));
 }
 
 #[test]

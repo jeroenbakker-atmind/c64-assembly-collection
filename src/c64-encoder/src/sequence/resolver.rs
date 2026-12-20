@@ -42,7 +42,8 @@ fn resolve_steps(
             | SequenceStep::WaitLoaded
             | SequenceStep::Recycle(_)
             | SequenceStep::WaitRefreshes(_)
-            | SequenceStep::SetPalette(_)
+            | SequenceStep::SetPalette { .. }
+            | SequenceStep::SetPaletteMulticolor { .. }
             | SequenceStep::End => {}
 
             SequenceStep::PlayFrames {

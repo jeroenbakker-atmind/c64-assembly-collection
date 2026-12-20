@@ -1,6 +1,6 @@
 use super::{
     Bank, BankBuilder, BlockScratchBuilder, CommandsLeft, Condition, ConditionBuilder, CurrentPTR, CurrentPtrMacros,
-    DecodeU16Char, FramesLeft, Irq, Loader, LoaderBackend, LoaderBuilder, LoaderRegularBuilder, Refresh,
+    Decode1x2Char, DecodeU16Char, FramesLeft, Irq, Loader, LoaderBackend, LoaderBuilder, LoaderRegularBuilder, Refresh,
     RefreshBuilder, RefreshWaitN, RegularLoaderBackend, Resource, ResourceBuilder, ScreenCharPTR,
     UpdateScreenBlocksDecoder,
 };
@@ -97,6 +97,7 @@ fn install_engine<'a, B: LoaderBackend>(
         .define_address("CHARSET_PTR_PAGE2", 0x2A00)
         .define_address("CHARSET_PTR_PAGE3", 0x2B00)
         .define_address("SCRATCH_SPACE_00", 0xFB)
+        .define_address("PALETTE_FOREGROUND", 0x8F)
         .add_block_scratch_addresses()
         .add_refresh_addresses()
         .add_frame_play_addresses()
@@ -120,6 +121,7 @@ fn install_engine<'a, B: LoaderBackend>(
         .module(Refresh::module_with_debug(debug))
         .module(RefreshWaitN::module())
         .module(DecodeU16Char::module())
+        .module(Decode1x2Char::module())
         .module(UpdateScreenBlocksDecoder::module());
     for (_, module) in all_decoder_modules() {
         builder.module(module);
@@ -226,26 +228,67 @@ impl Engine {
             )
             .function(
                 FunctionBuilder::default()
-                    .name("engine__set_palette4")
+                    .name("engine__set_palette_single")
                     .doc(&[
-                        "Apply a text-mode palette directly from the script.",
+                        "Apply a single-colour text-mode palette directly from the script.",
                         "",
-                        "A = palette[0] (background and border), X = palette[1] (all colour RAM).",
-                        "Palette entries 2 and 3 are unused in text mode.",
+                        "A = background (also border), X = foreground written to all colour RAM",
+                        "with bit 3 clear so characters stay single-colour.",
+                        "Clears the VIC-II multicolour bit in $D016 while preserving other bits.",
                     ])
                     .instructions(
                         InstructionBuilder::default()
                             .sta_addr("VIC2_BACKGROUND_COLOR")
                             .sta_addr("VIC2_BORDER_COLOR")
+                            .lda_addr("VIC2_CONTROL_2")
+                            .and_imm(0xEF)
+                            .sta_addr("VIC2_CONTROL_2")
                             .txa()
+                            .and_imm(0xF7)
                             .ldy_imm(0x00)
-                            .label("engine__set_palette4__loop")
+                            .label("engine__set_palette_single__loop")
                             .sta_addr_y("SCREEN_COLORS_PAGE0")
                             .sta_addr_y("SCREEN_COLORS_PAGE1")
                             .sta_addr_y("SCREEN_COLORS_PAGE2")
                             .sta_addr_y("SCREEN_COLORS_PAGE3")
                             .iny()
-                            .bne_addr("engine__set_palette4__loop")
+                            .bne_addr("engine__set_palette_single__loop")
+                            .rts()
+                            .build(),
+                    )
+                    .build(),
+            )
+            .function(
+                FunctionBuilder::default()
+                    .name("engine__set_palette_multicolor")
+                    .doc(&[
+                        "Apply a four-colour multicolour text palette directly from the script.",
+                        "",
+                        "A = background (also border), X = colour 1, Y = colour 2.",
+                        "PALETTE_FOREGROUND holds the foreground colour (0..=7).",
+                        "Sets the VIC-II multicolour bit in $D016 while preserving other bits and",
+                        "fills all colour RAM with bit 3 set plus the foreground colour.",
+                    ])
+                    .instructions(
+                        InstructionBuilder::default()
+                            .sta_addr("VIC2_BACKGROUND_COLOR")
+                            .sta_addr("VIC2_BORDER_COLOR")
+                            .stx_addr("VIC2_BACKGROUND_COLOR_1")
+                            .sty_addr("VIC2_BACKGROUND_COLOR_2")
+                            .lda_addr("VIC2_CONTROL_2")
+                            .ora_imm(0x10)
+                            .sta_addr("VIC2_CONTROL_2")
+                            .lda_addr("PALETTE_FOREGROUND")
+                            .and_imm(0x07)
+                            .ora_imm(0x08)
+                            .ldy_imm(0x00)
+                            .label("engine__set_palette_multicolor__loop")
+                            .sta_addr_y("SCREEN_COLORS_PAGE0")
+                            .sta_addr_y("SCREEN_COLORS_PAGE1")
+                            .sta_addr_y("SCREEN_COLORS_PAGE2")
+                            .sta_addr_y("SCREEN_COLORS_PAGE3")
+                            .iny()
+                            .bne_addr("engine__set_palette_multicolor__loop")
                             .rts()
                             .build(),
                     )

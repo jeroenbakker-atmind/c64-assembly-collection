@@ -525,6 +525,7 @@ Zero-page allocation:
 | `$8A/$8B` | `FRAME_PLAY_COUNT` | 16-bit count for `engine__frame__play_n`. |
 | `$8C/$8D` | `LOADER_STUB_SRC` | Stub backend source pointer. |
 | `$8E` | `CONDITION_VALUE` | Scratch for music-position comparison. |
+| `$8F` | `PALETTE_FOREGROUND` | Multicolour palette foreground byte for `engine__set_palette_multicolor`. |
 | `$FB` | `SCRATCH_SPACE_00` | Existing engine scratch. |
 | `$FC` | `SCREEN_CHAR_PTR` | Existing screen-character pointer. |
 | `$FE/$FF` | `CURRENT_PTR` | Existing frame-command pointer. |
@@ -920,14 +921,15 @@ All allocation is deterministic: same encoded resources + same config ⇒ same t
 Intro authors normally use the façade. The lower-level `c64_encoder::sequence` types remain available as an advanced escape hatch, but an intro file only encodes acts, declares resources, scripts playback, and writes the disk:
 
 ```rust
-use c64_encoder::intro::{Condition, Intro, IntroError};
+use c64_colors::colors::Color;
+use c64_encoder::intro::{Condition, Intro, IntroError, ResourceMode};
 use std::path::Path;
 
 fn build_dev_disk() -> Result<(), IntroError> {
     Intro::new("intro_main")
         .drive_ready_refreshes(20)
-        .resource("act1", "resources/render/001/")
-        .resource("act2", "resources/render/002/")
+        .resource("act1", "resources/render/001/", ResourceMode::BlackWhiteBayer2x2)
+        .resource("act2", "resources/render/002/", ResourceMode::MulticolorBayer2x2)
         .script(|resources, script| {
             let act1 = resources.get("act1")?;
             let act2 = resources.get("act2")?;
@@ -936,9 +938,11 @@ fn build_dev_disk() -> Result<(), IntroError> {
             script.wait_loaded();
 
             script.load(act2);
+            script.palette(Color::Black, Color::White);
             script.repeat_until(Condition::LoadComplete, |body| {
                 body.play(act1);
             });
+            script.palette_multicolor(Color::Black, Color::DarkGrey, Color::LightGrey, Color::White);
             script.play(act2);
             Ok(())
         })?
