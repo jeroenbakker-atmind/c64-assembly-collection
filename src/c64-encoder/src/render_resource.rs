@@ -42,9 +42,11 @@ pub struct ResourceUsage {
 /// A rendered frame directory such as `resources/render/001/` or
 /// `resources/render/loading/`.
 ///
-/// Frame PNGs must be numbered contiguously starting at either `0` or `1`. The
-/// definition only records the ordered frame paths and frame count. PNG
-/// decoding and encoding happen later, once the intro script is known.
+/// Frame PNGs must be numbered contiguously starting at either `0` or `1`.
+/// Frames may be 320x200 or 160x100; 160x100 frames are box-filter rescaled to
+/// 320x200 during encoding. The definition only records the ordered frame
+/// paths and frame count. PNG decoding and encoding happen later, once the
+/// intro script is known.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RenderResource {
     path: PathBuf,
@@ -196,7 +198,7 @@ impl fmt::Display for RenderResourceError {
             }
             RenderResourceError::InvalidFrameSize { path, width, height } => write!(
                 f,
-                "frame {} is {width}x{height}; only 160x100 images are supported",
+                "frame {} is {width}x{height}; only 320x200 and 160x100 images are supported",
                 path.display()
             ),
             RenderResourceError::NoStrategyFound => write!(f, "no encoding strategy produced a resource"),
@@ -238,7 +240,7 @@ pub fn encode_render_resource(
             path: frame_path.clone(),
             source,
         })?;
-        if image.width != 160 || image.height != 100 {
+        if !matches!((image.width, image.height), (320, 200) | (160, 100)) {
             return Err(RenderResourceError::InvalidFrameSize {
                 path: frame_path.clone(),
                 width: image.width,
@@ -865,6 +867,8 @@ fn build_frames_static_with_dynamic_charset(images: &ImageSequence<BitCharImage>
 #[cfg(test)]
 mod tests {
     use super::*;
+    use c64::image_container::SRGBImageContainer;
+    use c64_colors::colors::SRGB;
     use std::time::{SystemTime, UNIX_EPOCH};
 
     fn temp_dir(tag: &str) -> PathBuf {
@@ -969,6 +973,95 @@ mod tests {
                 }
             }
         }
+    }
+
+    fn write_test_png(path: &Path, width: usize, height: usize, pixel: impl Fn(usize, usize) -> SRGB) {
+        let mut buffer = Vec::with_capacity(width * height);
+        for y in 0..height {
+            for x in 0..width {
+                buffer.push(pixel(x, y));
+            }
+        }
+        let image = SRGBImageContainer { width, height, buffer };
+        c64::image_io::write_png::write_png(path.to_str().unwrap(), &image);
+    }
+
+    #[test]
+    fn encoding_accepts_320x200_160x100_and_mixed_resolutions() {
+        let path = temp_dir("resolutions");
+        write_test_png(&path.join("0001.png"), 320, 200, |x, y| {
+            if (x / 8 + y / 8) % 2 == 0 {
+                SRGB::from_rgb(255, 255, 255)
+            } else {
+                SRGB::from_rgb(0, 0, 0)
+            }
+        });
+        write_test_png(&path.join("0002.png"), 160, 100, |x, y| {
+            if (x / 4 + y / 4) % 2 == 0 {
+                SRGB::from_rgb(255, 255, 255)
+            } else {
+                SRGB::from_rgb(0, 0, 0)
+            }
+        });
+        write_test_png(&path.join("0003.png"), 320, 200, |x, y| {
+            if (x / 8 + y / 8) % 2 == 0 {
+                SRGB::from_rgb(0, 0, 0)
+            } else {
+                SRGB::from_rgb(255, 255, 255)
+            }
+        });
+
+        let resource = RenderResource::from_path(&path).unwrap();
+        let encoded = encode_render_resource(&resource, &ResourceUsage::default()).unwrap();
+        assert_eq!(encoded.frames.frames.len(), 3);
+
+        fs::remove_dir_all(path).unwrap();
+    }
+
+    #[test]
+    fn encoding_rescales_160x100_frames_like_their_320x200_counterparts() {
+        let low = temp_dir("low-res");
+        let high = temp_dir("high-res");
+        let low_pixel = |x: usize, y: usize| {
+            if (x * 7 + y * 13) % 11 < 5 {
+                SRGB::from_rgb(255, 255, 255)
+            } else {
+                SRGB::from_rgb(0, 0, 0)
+            }
+        };
+        write_test_png(&low.join("0001.png"), 160, 100, low_pixel);
+        write_test_png(&high.join("0001.png"), 320, 200, |x, y| low_pixel(x / 2, y / 2));
+
+        let low_resource = RenderResource::from_path(&low).unwrap();
+        let high_resource = RenderResource::from_path(&high).unwrap();
+        let low_encoded = encode_render_resource(&low_resource, &ResourceUsage::default()).unwrap();
+        let high_encoded = encode_render_resource(&high_resource, &ResourceUsage::default()).unwrap();
+        assert_eq!(low_encoded.frames.build(), high_encoded.frames.build());
+
+        fs::remove_dir_all(low).unwrap();
+        fs::remove_dir_all(high).unwrap();
+    }
+
+    #[test]
+    fn encoding_rejects_unsupported_frame_sizes() {
+        let path = temp_dir("bad-size");
+        write_test_png(&path.join("0001.png"), 320, 100, |_, _| SRGB::from_rgb(0, 0, 0));
+
+        let resource = RenderResource::from_path(&path).unwrap();
+        let error = encode_render_resource(&resource, &ResourceUsage::default()).unwrap_err();
+        match error {
+            RenderResourceError::InvalidFrameSize {
+                path: frame_path,
+                width,
+                height,
+            } => {
+                assert_eq!(frame_path, path.join("0001.png"));
+                assert_eq!((width, height), (320, 100));
+            }
+            other => panic!("unexpected error: {other}"),
+        }
+
+        fs::remove_dir_all(path).unwrap();
     }
 
     #[test]

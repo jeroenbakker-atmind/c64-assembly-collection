@@ -21,11 +21,11 @@ pub struct BitCharImage {
 
 impl Image for BitCharImage {
     fn height(&self) -> usize {
-        self.width * 8
+        self.height * 8
     }
 
     fn width(&self) -> usize {
-        self.height * 8
+        self.width * 8
     }
 
     fn get_pixel_color(&self, x: usize, y: usize) -> SRGB {
@@ -58,7 +58,7 @@ impl BitCharImage {
     }
 
     fn get_char(&self, char_x: usize, char_y: usize) -> &BitEncodedChar {
-        let index = char_y * char_y + char_x;
+        let index = char_y * self.width + char_x;
         &self.chars[index]
     }
 

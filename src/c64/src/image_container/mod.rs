@@ -4,6 +4,7 @@ use c64_colors::colors::{Color, SRGB};
 pub mod bit_char;
 pub mod image_sequence;
 pub mod palette4_bitmap;
+pub mod resize;
 pub mod standard_char;
 
 #[cfg(test)]
