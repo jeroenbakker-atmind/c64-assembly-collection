@@ -66,15 +66,21 @@ fn build_dev_disk() -> Result<(), IntroError> {
 }
 
 fn build_dev_disk_office() -> Result<(), IntroError> {
+    // The four-shade palette drives both Act 1's multicolour encoding and the
+    // runtime VIC-II palette.
+    let palette_1 = Palette4 {
+        colors: [Color::Black, Color::Green, Color::LightGreen, Color::White],
+    };
     Intro::new("intro_main")
         .drive_ready_refreshes(20)
         .allow_absolute_entry(true)
-        .resource(Resource::Act1, "resources/render/001/", ResourceMode::BlackWhiteBayer4x4)
+        .resource(Resource::Act1, "resources/render/001/", ResourceMode::MulticolorBayer2x2(palette_1))
         .script(|resources, script| {
             let act1 = resources.get(Resource::Act1)?;
             script.load(act1);
             script.wait_loaded();
-            script.repeat_count(10, |body| {
+            script.palette_multicolor(palette_1);
+            script.repeat_count(64, |body| {
                 body.play(act1);
             });
 
