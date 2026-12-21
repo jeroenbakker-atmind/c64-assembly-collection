@@ -94,12 +94,13 @@ pub struct ResourceUsage {
 /// A rendered frame directory such as `resources/render/001/` or
 /// `resources/render/loading/`.
 ///
-/// Frame PNGs must be numbered contiguously starting at either `0` or `1`.
-/// Single-colour modes accept 320x200 or 160x100 frames; 160x100 frames are
-/// box-filter rescaled to 320x200 during encoding. Multicolour modes require
-/// exactly 160x100 frames. The definition only records the ordered frame paths
-/// and frame count. PNG decoding and encoding happen later, once the intro
-/// script is known.
+/// Frame PNGs must be numbered contiguously starting at either `0` or `1` and
+/// must all share a single resolution; a resource may not mix frames of
+/// different resolutions. Single-colour modes accept 320x200 or 160x100
+/// frames; 160x100 frames are box-filter rescaled to 320x200 during encoding.
+/// Multicolour modes require exactly 160x100 frames. The definition only
+/// records the ordered frame paths and frame count. PNG decoding and encoding
+/// happen later, once the intro script is known.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RenderResource {
     path: PathBuf,
@@ -219,6 +220,14 @@ pub enum RenderResourceError {
         height: usize,
         mode: ResourceMode,
     },
+    MixedResolution {
+        path: PathBuf,
+        image_number: usize,
+        width: usize,
+        height: usize,
+        base_width: usize,
+        base_height: usize,
+    },
     NoStrategyFound,
 }
 
@@ -270,6 +279,19 @@ impl fmt::Display for RenderResourceError {
                 "frame {} is {width}x{height}; {mode} requires 160x100 images",
                 path.display()
             ),
+            RenderResourceError::MixedResolution {
+                path,
+                image_number,
+                width,
+                height,
+                base_width,
+                base_height,
+            } => write!(
+                f,
+                "resource directory {} mixes resolutions: image {image_number} is {width}x{height}, \
+                 but the resource starts with {base_width}x{base_height}",
+                path.display()
+            ),
             RenderResourceError::NoStrategyFound => write!(f, "no encoding strategy produced a resource"),
         }
     }
@@ -306,11 +328,33 @@ pub fn encode_render_resource(
     _usage: &ResourceUsage,
 ) -> Result<EncodedRenderResource, RenderResourceError> {
     let mut images = ImageSequence::<BitCharImage>::new();
-    for frame_path in &resource.frame_paths {
+    let mut base_size: Option<(usize, usize)> = None;
+    for (index, frame_path) in resource.frame_paths.iter().enumerate() {
         let image = try_read_png(frame_path).map_err(|source| RenderResourceError::DecodeFrame {
             path: frame_path.clone(),
             source,
         })?;
+        let size = (image.width, image.height);
+        if let Some(base) = base_size {
+            if base != size {
+                // Frame names are validated to be numeric in RenderResource::from_path.
+                let image_number = frame_path
+                    .file_stem()
+                    .and_then(|stem| stem.to_str())
+                    .and_then(|stem| stem.parse::<usize>().ok())
+                    .unwrap_or(index);
+                return Err(RenderResourceError::MixedResolution {
+                    path: resource.path.clone(),
+                    image_number,
+                    width: size.0,
+                    height: size.1,
+                    base_width: base.0,
+                    base_height: base.1,
+                });
+            }
+        } else {
+            base_size = Some(size);
+        }
         if mode.is_multicolor() {
             if (image.width, image.height) != (160, 100) {
                 return Err(RenderResourceError::InvalidFrameSizeForMode {
@@ -1107,7 +1151,7 @@ mod tests {
     }
 
     #[test]
-    fn encoding_accepts_320x200_160x100_and_mixed_resolutions() {
+    fn encoding_rejects_mixed_resolutions_and_reports_the_offending_image() {
         let path = temp_dir("resolutions");
         write_test_png(&path.join("0001.png"), 320, 200, |x, y| {
             if (x / 8 + y / 8) % 2 == 0 {
@@ -1132,8 +1176,34 @@ mod tests {
         });
 
         let resource = RenderResource::from_path(&path).unwrap();
-        let encoded = encode_render_resource(&resource, ResourceMode::BlackWhite, &ResourceUsage::default()).unwrap();
-        assert_eq!(encoded.frames.frames.len(), 3);
+        let error = encode_render_resource(&resource, ResourceMode::BlackWhite, &ResourceUsage::default()).unwrap_err();
+        assert!(
+            error.to_string().contains("image 2"),
+            "error should name the offending image: {error}"
+        );
+        match error {
+            RenderResourceError::MixedResolution {
+                path: resource_path,
+                image_number,
+                width,
+                height,
+                base_width,
+                base_height,
+            } => {
+                assert_eq!(resource_path, path);
+                assert_eq!(image_number, 2);
+                assert_eq!((width, height), (160, 100));
+                assert_eq!((base_width, base_height), (320, 200));
+            }
+            other => panic!("unexpected error: {other}"),
+        }
+
+        // A resource with a single resolution still encodes.
+        fs::remove_file(path.join("0002.png")).unwrap();
+        fs::remove_file(path.join("0003.png")).unwrap();
+        let uniform = RenderResource::from_path(&path).unwrap();
+        let encoded = encode_render_resource(&uniform, ResourceMode::BlackWhite, &ResourceUsage::default()).unwrap();
+        assert_eq!(encoded.frames.frames.len(), 1);
 
         fs::remove_dir_all(path).unwrap();
     }
