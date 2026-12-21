@@ -720,17 +720,21 @@ fn build_frames_initial(images: &ImageSequence<BitCharImage>, encoding: CharEnco
             demo_frame.extend(&commands);
         }
 
-        let previous_screen = if frame_index == 0 {
-            // TODO: find most used char in text_mode_screen.
-            UpdateTextModeScreen::filled(0xFF)
+        let (commands, _) = if frame_index == 0 {
+            // Frame 1 can be entered from the boot state, where the screen content is
+            // unknown, so its screen update must be state-independent. Clearing the
+            // screen to its most used char and writing the cells that differ from it
+            // (or a full update) renders the same image whatever the screen held
+            // before playback.
+            let screen = &screen_per_frame[frame_index];
+            choose_best_text_mode_update(&screen.chars, &screen.chars, false, true)
         } else {
-            screen_per_frame[frame_index - 1].clone()
-        };
+            let previous_screen = &screen_per_frame[frame_index - 1];
+            let screen = &screen_per_frame[frame_index];
 
-        // Character updates are applied while the previous frame is still visible. A slot that
-        // is on screen at that moment must not change, or the animation shows a mix of old and
-        // new glyphs.
-        if frame_index > 0 {
+            // Character updates are applied while the previous frame is still visible. A slot that
+            // is on screen at that moment must not change, or the animation shows a mix of old and
+            // new glyphs.
             let from_charset = &charmap_per_frame[frame_index - 1];
             debug_assert!(
                 from_charset
@@ -740,17 +744,12 @@ fn build_frames_initial(images: &ImageSequence<BitCharImage>, encoding: CharEnco
                     .all(|(slot, (from, to))| from == to || !previous_screen.chars.contains(&(slot as u8))),
                 "frame {frame} updates a character slot that is still visible in the previous frame"
             );
-        }
 
-        // Do not clear the text screen: the previous frame is still visible while commands are
-        // processed, so a clear would flash the whole screen before the new characters are written.
-        // RLE and partial updates only write the cells that actually change.
-        let (commands, _) = choose_best_text_mode_update(
-            &previous_screen.chars,
-            &screen_per_frame[frame_index].chars,
-            true,
-            false,
-        );
+            // Do not clear the text screen: the previous frame is still visible while commands are
+            // processed, so a clear would flash the whole screen before the new characters are written.
+            // RLE and partial updates only write the cells that actually change.
+            choose_best_text_mode_update(&previous_screen.chars, &screen.chars, true, false)
+        };
         demo_frame.extend(&commands);
         result.push(demo_frame);
     }
@@ -926,8 +925,11 @@ fn build_frames_one_charmap(images: &ImageSequence<BitCharImage>, encoding: Char
         }
 
         if frame == 1 {
+            // Frame 1 can be entered from the boot state, where the screen content is
+            // unknown, so its screen update must be state-independent: a full update or
+            // a clear followed by a delta, never a delta from a placeholder screen.
             let (commands, _) =
-                choose_best_text_mode_update(&text_screen.screen_chars, &new_text_screen.screen_chars, false, true);
+                choose_best_text_mode_update(&new_text_screen.screen_chars, &new_text_screen.screen_chars, false, true);
             let update_charmap_commands =
                 choose_best_charset_update_with_encoding(&charmap, &charmap, false, true, encoding).0;
 
@@ -1425,5 +1427,62 @@ mod tests {
         }
 
         fs::remove_dir_all(path).unwrap();
+    }
+
+    #[test]
+    fn frame_one_renders_the_same_image_from_any_previous_state() {
+        // Frame 1 can be entered from the boot state, where the screen and
+        // charset content is unknown. Its commands must establish the frame
+        // regardless of what was visible before, so encoding from a junk
+        // state has to produce the same visible states as from boot.
+        // The 2x2 charset encoding stores one bit per 2x2 pixel block, so the
+        // test glyphs are expanded from distinct 16 bit codes.
+        let glyphs = (0..256_u16)
+            .map(|encoded| crate::charmap::encoding::decode_char(encoded))
+            .collect::<Vec<_>>();
+        let mut images = ImageSequence::<BitCharImage>::new();
+        for frame in 0..3 {
+            let mut image = BitCharImage::new(40, 25);
+            for (offset, cell) in image.chars.iter_mut().enumerate() {
+                *cell = glyphs[(offset + frame) % glyphs.len()];
+            }
+            images.push(image);
+        }
+        // Frame 1 visits every charset slot, so a state-dependent frame-1
+        // screen update would leave stale cells behind.
+        assert_eq!(images[0].all_unique_chars().len(), 256);
+
+        let frames = Strategy::Initial.build_frames_with_encoding(&images, CharEncoding::TwoByTwo);
+        let records = frames.iter().map(FrameBuilder::frame_record_bytes).collect::<Vec<_>>();
+
+        let from_boot = crate::evaluator::evaluate_records(&records).unwrap();
+        let mut junk = crate::evaluator::state::State::default();
+        junk.text_screen.screen_chars = [0x20; 1000];
+        for slot in 0..=255_u8 {
+            junk.charset.update_char(slot, 0x0101_0101_0101_0101_u64 ^ u64::from(slot));
+        }
+        let from_junk = crate::evaluator::evaluate_records_from(junk, &records).unwrap();
+
+        assert_eq!(from_boot.len(), from_junk.len() + 1);
+        for (index, state) in from_junk.iter().enumerate() {
+            // The visible state after each record must not depend on the
+            // starting state.
+            assert_eq!(
+                crate::evaluator::state::FrameState::from_state(&from_boot[index + 1]),
+                crate::evaluator::state::FrameState::from_state(state),
+                "frame {} renders differently from a junk state",
+                index + 1
+            );
+            // And it must render the source image.
+            for (offset, expected_char) in images[index].chars.iter().enumerate() {
+                let screen_char = state.text_screen.screen_chars[offset];
+                assert_eq!(
+                    state.charset.glyph(screen_char),
+                    *expected_char,
+                    "frame {} cell {offset} renders the wrong glyph",
+                    index + 1
+                );
+            }
+        }
     }
 }
