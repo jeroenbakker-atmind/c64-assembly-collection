@@ -12,7 +12,13 @@ pub enum DitheringMode {
     /// rounds to the nearest of its four levels.
     #[default]
     None,
+    /// Bayer 2x2 ordered dithering. Single-colour text applies it per 2x2
+    /// pixel block, because its charset stores one bit per block; multicolour
+    /// applies it per pixel.
     Bayer2x2,
+    /// Bayer 4x4 ordered dithering. Single-colour text applies it per 2x2
+    /// pixel block, because its charset stores one bit per block; multicolour
+    /// applies it per pixel.
     Bayer4x4,
 }
 
@@ -43,11 +49,42 @@ impl DitheredText {
     fn convert_320x200(&self, input: &dyn Image) -> BitCharImage {
         let mut bit_char_image = BitCharImage::new(320 / 8, 200 / 8);
 
-        for y in 0..200 {
-            for x in 0..320 {
-                let c = input.get_pixel_color(x, y);
-                if luminance(c) > self.dithering.threshold(x, y) {
-                    bit_char_image.set_pixel_color(x, y);
+        match self.dithering {
+            // Single-colour text stores one bit per 2x2 pixel block, so a
+            // pixel-level pattern would be flattened by the charset encoding.
+            // The dither decision is made per 2x2 block instead: the block's
+            // average luma is compared with the Bayer threshold at the block
+            // position (the matrix tiles over the block grid), and all four
+            // pixels of the block are set or left clear together.
+            DitheringMode::Bayer2x2 | DitheringMode::Bayer4x4 => {
+                for block_y in 0..100 {
+                    for block_x in 0..160 {
+                        let luma = (0..2)
+                            .flat_map(|dy| {
+                                (0..2).map(move |dx| {
+                                    luminance(input.get_pixel_color(block_x * 2 + dx, block_y * 2 + dy)) as u32
+                                })
+                            })
+                            .sum::<u32>()
+                            / 4;
+                        if (luma as u8) > self.dithering.threshold(block_x, block_y) {
+                            for dy in 0..2 {
+                                for dx in 0..2 {
+                                    bit_char_image.set_pixel_color(block_x * 2 + dx, block_y * 2 + dy);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            DitheringMode::None => {
+                for y in 0..200 {
+                    for x in 0..320 {
+                        let c = input.get_pixel_color(x, y);
+                        if luminance(c) > self.dithering.threshold(x, y) {
+                            bit_char_image.set_pixel_color(x, y);
+                        }
+                    }
                 }
             }
         }
@@ -156,41 +193,60 @@ mod tests {
     }
 
     #[test]
-    fn bayer_2x2_dithers_at_the_output_pixel_grid() {
+    fn bayer_2x2_sets_whole_2x2_blocks() {
         let input = image(320, 200, |_, _| SRGB::from_rgb(64, 64, 64));
         let result = DitheredText::new(DitheringMode::Bayer2x2).convert(&input);
 
+        // The block at (0, 0) has luma 64, above the Bayer threshold 32 at
+        // that block position, so all four of its pixels are set.
         assert!(result.get_pixel_color(0, 0).r > 0x7F);
-        assert!(result.get_pixel_color(1, 0).r <= 0x7F);
-        assert!(result.get_pixel_color(0, 1).r <= 0x7F);
-        assert!(result.get_pixel_color(1, 1).r <= 0x7F);
+        assert!(result.get_pixel_color(1, 0).r > 0x7F);
+        assert!(result.get_pixel_color(0, 1).r > 0x7F);
+        assert!(result.get_pixel_color(1, 1).r > 0x7F);
+        // The neighbouring blocks stay clear: 64 is not above 224, 160 or 96.
+        assert!(result.get_pixel_color(2, 0).r <= 0x7F);
+        assert!(result.get_pixel_color(3, 0).r <= 0x7F);
+        assert!(result.get_pixel_color(0, 2).r <= 0x7F);
+        assert!(result.get_pixel_color(1, 3).r <= 0x7F);
+        assert!(result.get_pixel_color(2, 2).r <= 0x7F);
     }
 
     #[test]
-    fn bayer_4x4_dithers_at_the_output_pixel_grid() {
+    fn bayer_4x4_sets_whole_2x2_blocks() {
         let input = image(320, 200, |_, _| SRGB::from_rgb(100, 100, 100));
         let result = DitheredText::new(DitheringMode::Bayer4x4).convert(&input);
 
+        // Blocks (0,0), (2,0) and (1,1) have luma 100, above their thresholds
+        // 8, 40 and 72; blocks (1,0), (3,0), (0,1) stay below 136, 168, 200.
         assert!(result.get_pixel_color(0, 0).r > 0x7F);
-        assert!(result.get_pixel_color(1, 0).r <= 0x7F);
-        assert!(result.get_pixel_color(2, 0).r > 0x7F);
-        assert!(result.get_pixel_color(3, 0).r <= 0x7F);
-        assert!(result.get_pixel_color(0, 1).r <= 0x7F);
         assert!(result.get_pixel_color(1, 1).r > 0x7F);
-        assert!(result.get_pixel_color(2, 1).r <= 0x7F);
+        assert!(result.get_pixel_color(4, 0).r > 0x7F);
+        assert!(result.get_pixel_color(5, 1).r > 0x7F);
+        assert!(result.get_pixel_color(2, 2).r > 0x7F);
+        assert!(result.get_pixel_color(3, 3).r > 0x7F);
+        assert!(result.get_pixel_color(2, 0).r <= 0x7F);
         assert!(result.get_pixel_color(3, 1).r <= 0x7F);
+        assert!(result.get_pixel_color(6, 0).r <= 0x7F);
+        assert!(result.get_pixel_color(0, 2).r <= 0x7F);
+        assert!(result.get_pixel_color(1, 3).r <= 0x7F);
     }
 
     #[test]
-    fn bayer_160x100_dithers_after_rescaling_to_the_320x200_grid() {
+    fn bayer_160x100_dithers_per_block_after_rescaling_to_320x200() {
         let input = image(160, 100, |_, _| SRGB::from_rgb(100, 100, 100));
         let result = DitheredText::new(DitheringMode::Bayer2x2).convert(&input);
 
-        // Each source pixel becomes a 2x2 output block; the 2x2 Bayer matrix
-        // therefore falls entirely inside one source pixel.
+        // Each source pixel becomes one 2x2 block that is set or clear as a
+        // whole: the Bayer matrix tiles over the block grid. Block (0,0) has
+        // luma 100 above threshold 32, block (1,1) above threshold 96, while
+        // blocks (1,0) and (0,1) stay below 224 and 160.
         assert!(result.get_pixel_color(0, 0).r > 0x7F);
-        assert!(result.get_pixel_color(1, 0).r <= 0x7F);
-        assert!(result.get_pixel_color(0, 1).r <= 0x7F);
         assert!(result.get_pixel_color(1, 1).r > 0x7F);
+        assert!(result.get_pixel_color(2, 2).r > 0x7F);
+        assert!(result.get_pixel_color(3, 3).r > 0x7F);
+        assert!(result.get_pixel_color(2, 0).r <= 0x7F);
+        assert!(result.get_pixel_color(3, 1).r <= 0x7F);
+        assert!(result.get_pixel_color(0, 2).r <= 0x7F);
+        assert!(result.get_pixel_color(1, 3).r <= 0x7F);
     }
 }

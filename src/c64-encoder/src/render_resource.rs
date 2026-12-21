@@ -36,9 +36,11 @@ use c64::{
 pub enum ResourceMode {
     /// Single-colour text mode, bright pixels above 127.
     BlackWhite,
-    /// Single-colour text mode with 2x2 ordered dithering.
+    /// Single-colour text mode with 2x2 ordered dithering. The charset stores
+    /// one bit per 2x2 pixel block, so the dither decision is made per block.
     BlackWhiteBayer2x2,
-    /// Single-colour text mode with 4x4 ordered dithering.
+    /// Single-colour text mode with 4x4 ordered dithering. The charset stores
+    /// one bit per 2x2 pixel block, so the dither decision is made per block.
     BlackWhiteBayer4x4,
     /// Multicolour text mode with four luminance levels.
     Multicolor,
@@ -1481,6 +1483,34 @@ mod tests {
                     *expected_char,
                     "frame {} cell {offset} renders the wrong glyph",
                     index + 1
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn bayer_dithered_glyphs_survive_the_charset_encoding() {
+        use crate::charmap::encoding::{decode_char, encode_char};
+
+        // Single-colour text stores one bit per 2x2 pixel block, so dithered
+        // output must be block-uniform or the charset encoding would flatten
+        // the Bayer pattern into solid blocks.
+        for mode in [ResourceMode::BlackWhiteBayer2x2, ResourceMode::BlackWhiteBayer4x4] {
+            let mut buffer = Vec::with_capacity(320 * 200);
+            for y in 0..200 {
+                for x in 0..320 {
+                    // A grey gradient exercises every threshold in the matrix.
+                    let value = ((x + y) % 256) as u8;
+                    buffer.push(SRGB::from_rgb(value, value, value));
+                }
+            }
+            let image = SRGBImageContainer { width: 320, height: 200, buffer };
+            let dithered = DitheredText::new(mode.dithering()).convert(&image);
+            for glyph in &dithered.chars {
+                assert_eq!(
+                    decode_char(encode_char(*glyph)),
+                    *glyph,
+                    "{mode} glyph {glyph:016X} does not survive the charset encoding"
                 );
             }
         }
