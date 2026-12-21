@@ -31,11 +31,7 @@ fn build_dev_disk() -> Result<(), IntroError> {
             "resources/render/001/",
             ResourceMode::BlackWhiteBayer2x2,
         )
-        .resource(
-            Resource::Act2,
-            "resources/render/002/",
-            ResourceMode::BlackWhite,
-        )
+        .resource(Resource::Act2, "resources/render/002/", ResourceMode::BlackWhite)
         .script(|resources, script| {
             let loading_animation = resources.get(Resource::Loading)?;
             let act1 = resources.get(Resource::Act1)?;
@@ -74,7 +70,11 @@ fn build_dev_disk_office() -> Result<(), IntroError> {
     Intro::new("intro_main")
         .drive_ready_refreshes(20)
         .allow_absolute_entry(true)
-        .resource(Resource::Act1, "resources/render/001/", ResourceMode::MulticolorBayer2x2(palette_1))
+        .resource(
+            Resource::Act1,
+            "resources/render/001/",
+            ResourceMode::MulticolorBayer2x2(palette_1),
+        )
         .script(|resources, script| {
             let act1 = resources.get(Resource::Act1)?;
             script.load(act1);

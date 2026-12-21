@@ -2,10 +2,7 @@ use c64_colors::palette::Palette4;
 
 use crate::image_container::{bit_char::BitCharImage, Image};
 
-use super::{
-    dithered_text::DitheringMode,
-    ImageConverter,
-};
+use super::{dithered_text::DitheringMode, ImageConverter};
 
 /// Convert a 160x100 image to VIC-II multicolor text glyphs.
 ///

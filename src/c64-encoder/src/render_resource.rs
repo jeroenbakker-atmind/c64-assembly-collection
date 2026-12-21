@@ -942,8 +942,12 @@ fn build_frames_one_charmap(images: &ImageSequence<BitCharImage>, encoding: Char
             // Frame 1 can be entered from the boot state, where the screen content is
             // unknown, so its screen update must be state-independent: a full update or
             // a clear followed by a delta, never a delta from a placeholder screen.
-            let (commands, _) =
-                choose_best_text_mode_update(&new_text_screen.screen_chars, &new_text_screen.screen_chars, false, true);
+            let (commands, _) = choose_best_text_mode_update(
+                &new_text_screen.screen_chars,
+                &new_text_screen.screen_chars,
+                false,
+                true,
+            );
             let update_charmap_commands =
                 choose_best_charset_update_with_encoding(&charmap, &charmap, false, true, encoding).0;
 
@@ -1490,7 +1494,8 @@ mod tests {
         let mut junk = crate::evaluator::state::State::default();
         junk.text_screen.screen_chars = [0x20; 1000];
         for slot in 0..=255_u8 {
-            junk.charset.update_char(slot, 0x0101_0101_0101_0101_u64 ^ u64::from(slot));
+            junk.charset
+                .update_char(slot, 0x0101_0101_0101_0101_u64 ^ u64::from(slot));
         }
         let from_junk = crate::evaluator::evaluate_records_from(junk, &records).unwrap();
 
@@ -1533,7 +1538,11 @@ mod tests {
                     buffer.push(SRGB::from_rgb(value, value, value));
                 }
             }
-            let image = SRGBImageContainer { width: 320, height: 200, buffer };
+            let image = SRGBImageContainer {
+                width: 320,
+                height: 200,
+                buffer,
+            };
             let dithered = DitheredText::new(mode.dithering()).convert(&image);
             for glyph in &dithered.chars {
                 assert_eq!(
