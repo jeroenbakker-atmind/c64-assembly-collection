@@ -62,6 +62,24 @@ fn build_dev_disk() -> Result<(), IntroError> {
         .write_disk(Path::new("development.D64"), "development", b"FYR", "intro")
 }
 
+fn build_dev_disk_office() -> Result<(), IntroError> {
+    Intro::new("intro_main")
+        .drive_ready_refreshes(20)
+        .allow_absolute_entry(true)
+        .resource(Resource::Act1, "resources/render/001/", ResourceMode::BlackWhiteBayer4x4)
+        .script(|resources, script| {
+            let act1 = resources.get(Resource::Act1)?;
+            script.load(act1);
+            script.wait_loaded();
+            script.repeat_count(10, |body| {
+                body.play(act1);
+            });
+
+            Ok(())
+        })?
+        .write_disk(Path::new("development.D64"), "development", b"FYR", "intro")
+}
+
 fn main() -> Result<(), IntroError> {
-    build_dev_disk()
+    build_dev_disk_office()
 }
