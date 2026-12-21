@@ -44,9 +44,9 @@ pub enum ResourceMode {
     BlackWhite,             // single-colour, cutoff at 127
     BlackWhiteBayer2x2,     // single-colour, 2x2 ordered dithering
     BlackWhiteBayer4x4,     // single-colour, 4x4 ordered dithering
-    Multicolor,             // four-level multicolour text
-    MulticolorBayer2x2,     // four-level multicolour text, 2x2 ordered dithering
-    MulticolorBayer4x4,     // four-level multicolour text, 4x4 ordered dithering
+    Multicolor(Palette4),             // multicolour text quantized against the playback palette
+    MulticolorBayer2x2(Palette4),     // multicolour text, 2x2 ordered dithering against the palette
+    MulticolorBayer4x4(Palette4),     // multicolour text, 4x4 ordered dithering against the palette
 }
 ```
 
@@ -103,13 +103,7 @@ impl IntroScript {
     // Frame resources carry screen/charset updates only; the script owns the
     // palette and VIC-II mode. Top-level only, like load/wait_loaded.
     pub fn palette(&mut self, background: Color, foreground: Color) -> &mut Self;
-    pub fn palette_multicolor(
-        &mut self,
-        background: Color,
-        color1: Color,
-        color2: Color,
-        foreground: Color,
-    ) -> &mut Self;
+    pub fn palette_multicolor(&mut self, palette: Palette4) -> &mut Self;
 
     // One `play` covers the whole registered resource. FrameResource carries
     // its own frame count; no plan.frames(name) call and no part iteration.
@@ -168,10 +162,15 @@ impl fmt::Display for Resource {
 }
 
 fn main() -> Result<(), IntroError> {
+    // The same palette feeds the multicolour resource's build-time quantization
+    // and the runtime VIC-II mode switch.
+    let greyscale = Palette4 {
+        colors: [Color::Black, Color::DarkGrey, Color::LightGrey, Color::White],
+    };
     let intro = Intro::new("intro_main")
         .drive_ready_refreshes(20)
         .resource(Resource::Act1, "resources/render/001/", ResourceMode::BlackWhiteBayer2x2)
-        .resource(Resource::Act2, "resources/render/002/", ResourceMode::MulticolorBayer2x2)
+        .resource(Resource::Act2, "resources/render/002/", ResourceMode::MulticolorBayer2x2(greyscale))
         .script(|resources, script| {
             let act1 = resources.get(Resource::Act1)?;
             let act2 = resources.get(Resource::Act2)?;
@@ -184,7 +183,7 @@ fn main() -> Result<(), IntroError> {
             script.repeat_until(Condition::LoadComplete, |body| {
                 body.play(act1);
             });
-            script.palette_multicolor(Color::Black, Color::DarkGrey, Color::LightGrey, Color::White);
+            script.palette_multicolor(greyscale);
             script.play(act2);
             Ok(())
         })?;
@@ -202,14 +201,14 @@ fn main() -> Result<(), IntroError> {
 
 Build-time rules keep the script flat: `load`, `wait_loaded`, `palette`, and `palette_multicolor` are only legal at the top level, and repeats (`repeat_count`/`repeat_until`) must not be nested. A body may contain only playback and refresh steps. The façade returns `IntroError::InvalidScript` for violations, and the low-level emitter validator rejects the same shapes.
 
-Each `.resource(key, path, mode)` selects how that resource's frames are interpreted at build time. Input images are converted to greyscale with Rec. 601 luma when loaded. `BlackWhite` thresholds at 127; `BlackWhiteBayer2x2` and `BlackWhiteBayer4x4` use ordered Bayer dithering per 2x2 pixel block of the 320x200 output grid — the single-colour charset stores one bit per block, so the dither decision is made per block and all four of its pixels are set or left clear together. Single-colour modes accept 320x200 or 160x100 frames; 160x100 frames are box-rescaled to 320x200. `Multicolor`, `MulticolorBayer2x2`, and `MulticolorBayer4x4` require exactly 160x100 frames and quantize luma to four levels (background, colour 1, colour 2, foreground). Each source pixel becomes a 2x2 screen block, packed as four two-bit pixels per character row. The mode enum controls only build-time encoding; `.palette(...)` and `.palette_multicolor(...)` control the runtime VIC-II mode explicitly, and `.play(...)` does not switch it automatically.
+Each `.resource(key, path, mode)` selects how that resource's frames are interpreted at build time. Input images are converted to greyscale with Rec. 601 luma when loaded. `BlackWhite` thresholds at 127; `BlackWhiteBayer2x2` and `BlackWhiteBayer4x4` use ordered Bayer dithering per 2x2 pixel block of the 320x200 output grid — the single-colour charset stores one bit per block, so the dither decision is made per block and all four of its pixels are set or left clear together. Single-colour modes accept 320x200 or 160x100 frames; 160x100 frames are box-rescaled to 320x200. `Multicolor`, `MulticolorBayer2x2`, and `MulticolorBayer4x4` carry a `Palette4` of the playback colours, require exactly 160x100 frames, and snap each pixel to the palette colour whose luminance is nearest; the Bayer threshold shifts that decision by up to half the luminance gap between the two neighbouring colours. Each source pixel becomes a 2x2 screen block, packed as four two-bit pixels per character row, and the dither is decided once per source pixel so the two raster rows of a block stay equal — the 1x2 charset encoding stores every other row and duplicates it. The mode enum controls only build-time encoding; `.palette(...)` and `.palette_multicolor(...)` control the runtime VIC-II mode explicitly, and `.play(...)` does not switch it automatically.
 
 Rendered frame resources contain only screen and charset updates; they no longer embed palette commands. The palette is a separate script element:
 
 - `palette(background, foreground)` selects single-colour text mode: `background` sets `$D020`/`$D021`, `foreground` fills all colour RAM with bit 3 clear, and `$D016` bit 4 (MCM) is cleared while other bits are preserved. It emits `lda`/`ldx`/`jsr engine__set_palette_single`.
-- `palette_multicolor(background, color1, color2, foreground)` selects multicolour text mode: `background` sets `$D020`/`$D021`, `color1`/`color2` set `$D022`/`$D023`, and colour RAM is filled with `0x08 | foreground` (bit 3 marks each character as multicolour). `foreground` must be in 0..=7 (Black through Yellow); larger values are rejected at build time. It sets `$D016` bit 4 while preserving other bits and emits `lda`/`sta PALETTE_FOREGROUND`/`lda`/`ldx`/`ldy`/`jsr engine__set_palette_multicolor`.
+- `palette_multicolor(palette)` selects multicolour text mode: `palette.colors[0..3]` are background, colour 1 and colour 2, written to `$D020`..`$D023`, and colour RAM is filled with `0x08 | foreground` (bit 3 marks each character as multicolour). The foreground (`colors[3]`) must be in 0..=7 (Black through Yellow); larger values are rejected at build time. It sets `$D016` bit 4 while preserving other bits and emits `lda`/`sta PALETTE_FOREGROUND`/`lda`/`ldx`/`ldy`/`jsr engine__set_palette_multicolor`.
 
-Both palette calls are top-level only, change VIC-II state exactly where the script calls them, and are rejected inside loops or repeats. The builder uses black/white `palette(Black, White)` before the loading animation, `BlackWhite` for Loading, `BlackWhiteBayer2x2` for Act 1, and a greyscale `palette_multicolor(Black, DarkGrey, LightGrey, White)` before `MulticolorBayer2x2` Act 2.
+Both palette calls are top-level only, change VIC-II state exactly where the script calls them, and are rejected inside loops or repeats. The builder uses black/white `palette(Black, White)` before the loading animation, `BlackWhite` for Loading, `BlackWhiteBayer2x2` for Act 1, and a greyscale `palette_multicolor(Black, DarkGrey, LightGrey, White)` before `MulticolorBayer2x2` Act 2. Pass the same `Palette4` value to the multicolour `.resource(...)` mode and to `palette_multicolor(...)` so the build-time quantization target matches the runtime VIC-II colours; the builder does not cross-check the two, the author keeps them in sync.
 
 Loop placement stays in the same script closure. Counted and condition loops are already scriptable with `repeat_count` / `repeat_until`; hand-written `Label`/`Goto` support from `.designs/intro-loop-goto.md` remains deferred:
 

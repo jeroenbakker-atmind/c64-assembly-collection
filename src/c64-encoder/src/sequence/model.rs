@@ -1,4 +1,5 @@
 use c64_colors::colors::Color;
+use c64_colors::palette::Palette4;
 
 use super::resources::{EntryKey, ResourceId};
 
@@ -58,14 +59,11 @@ pub enum SequenceStep {
     },
     /// Set the four-colour multicolour palette and enable multicolour mode.
     ///
-    /// `background`, `color1`, and `color2` become `$D021`..`$D023`;
-    /// `foreground` fills colour RAM with bit 3 set and must be in 0..=7.
-    /// Top-level only.
+    /// `palette.colors[0..3]` become background, colour 1 and colour 2
+    /// (`$D021`..`$D023`); the foreground (`colors[3]`) fills colour RAM with
+    /// bit 3 set and must be in 0..=7. Top-level only.
     SetPaletteMulticolor {
-        background: Color,
-        color1: Color,
-        color2: Color,
-        foreground: Color,
+        palette: Palette4,
     },
     RepeatCount {
         count: u16,
@@ -155,13 +153,8 @@ impl Sequence {
         self
     }
 
-    pub fn palette_multicolor(mut self, background: Color, color1: Color, color2: Color, foreground: Color) -> Self {
-        self.steps.push(SequenceStep::SetPaletteMulticolor {
-            background,
-            color1,
-            color2,
-            foreground,
-        });
+    pub fn palette_multicolor(mut self, palette: Palette4) -> Self {
+        self.steps.push(SequenceStep::SetPaletteMulticolor { palette });
         self
     }
 

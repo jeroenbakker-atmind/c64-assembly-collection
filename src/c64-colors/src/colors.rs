@@ -41,6 +41,11 @@ impl Color {
             Color::LightGrey,
         ]
     }
+
+    /// Perceptual greyscale (Rec. 601 luma) of this colour's SRGB form.
+    pub fn luminance(self) -> u8 {
+        SRGB::from(self).luminance()
+    }
 }
 
 #[derive(Copy, Clone, Debug)]
@@ -100,6 +105,11 @@ impl From<Color> for u8 {
 impl SRGB {
     pub fn from_rgb(r: u8, g: u8, b: u8) -> SRGB {
         SRGB { r, g, b }
+    }
+
+    /// Perceptual greyscale (Rec. 601 luma) of this colour, 0..=255.
+    pub fn luminance(self) -> u8 {
+        ((self.r as u32 * 299 + self.g as u32 * 587 + self.b as u32 * 114 + 500) / 1000) as u8
     }
 
     pub fn average(colors: &[SRGB]) -> Option<SRGB> {

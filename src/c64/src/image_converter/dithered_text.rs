@@ -1,4 +1,3 @@
-use c64_colors::colors::SRGB;
 use c64_dithering::dithering::bayer::{Bayer2x2, Bayer4x4, DitherPattern};
 
 use crate::image_container::{bit_char::BitCharImage, resize::resize_box, Image};
@@ -9,7 +8,7 @@ use super::ImageConverter;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum DitheringMode {
     /// No ordered dithering: single-colour uses the 127 cutoff, multicolour
-    /// rounds to the nearest of its four levels.
+    /// snaps to the palette colour with the nearest luminance.
     #[default]
     None,
     /// Bayer 2x2 ordered dithering. Single-colour text applies it per 2x2
@@ -30,11 +29,6 @@ impl DitheringMode {
             DitheringMode::Bayer4x4 => Bayer4x4 {}.threshold(x, y),
         }
     }
-}
-
-/// Convert an RGB sample to perceptual greyscale (Rec. 601 luma).
-pub(crate) fn luminance(color: SRGB) -> u8 {
-    ((color.r as u32 * 299 + color.g as u32 * 587 + color.b as u32 * 114 + 500) / 1000) as u8
 }
 
 pub struct DitheredText {
@@ -62,7 +56,7 @@ impl DitheredText {
                         let luma = (0..2)
                             .flat_map(|dy| {
                                 (0..2).map(move |dx| {
-                                    luminance(input.get_pixel_color(block_x * 2 + dx, block_y * 2 + dy)) as u32
+                                    input.get_pixel_color(block_x * 2 + dx, block_y * 2 + dy).luminance() as u32
                                 })
                             })
                             .sum::<u32>()
@@ -81,7 +75,7 @@ impl DitheredText {
                 for y in 0..200 {
                     for x in 0..320 {
                         let c = input.get_pixel_color(x, y);
-                        if luminance(c) > self.dithering.threshold(x, y) {
+                        if c.luminance() > self.dithering.threshold(x, y) {
                             bit_char_image.set_pixel_color(x, y);
                         }
                     }

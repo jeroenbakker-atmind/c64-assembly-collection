@@ -19,6 +19,7 @@ use c64_assembler::{
     Application,
 };
 use c64_colors::colors::Color;
+use c64_colors::palette::Palette4;
 use cbm::{
     disk::{directory::FileType, Id},
     Petscii,
@@ -271,28 +272,20 @@ impl IntroScript {
 
     /// Set the four-colour multicolour text palette and enable multicolour mode.
     ///
-    /// `background`, `color1`, and `color2` are written to `$D021`..`$D023`.
-    /// `foreground` fills colour RAM with bit 3 set and must therefore be a
-    /// colour in 0..=7. Like [`Self::palette`], this is top-level only.
-    pub fn palette_multicolor(
-        &mut self,
-        background: Color,
-        color1: Color,
-        color2: Color,
-        foreground: Color,
-    ) -> &mut Self {
+    /// `palette.colors[0..3]` are written as background, colour 1 and colour 2
+    /// to `$D021`..`$D023`. The foreground (`colors[3]`) fills colour RAM with
+    /// bit 3 set and must therefore be a colour in 0..=7. Like [`Self::palette`],
+    /// this is top-level only.
+    pub fn palette_multicolor(&mut self, palette: Palette4) -> &mut Self {
         if self.nested {
             self.fail("palette_multicolor is only allowed at the top level of a script");
             return self;
         }
-        if u8::from(foreground) > 7 {
+        if u8::from(palette.colors[3]) > 7 {
             self.fail("palette_multicolor foreground must be a colour in 0..=7");
             return self;
         }
-        self.sequence = self
-            .sequence
-            .clone()
-            .palette_multicolor(background, color1, color2, foreground);
+        self.sequence = self.sequence.clone().palette_multicolor(palette);
         self
     }
 
@@ -1181,26 +1174,25 @@ mod tests {
 
     #[test]
     fn multicolor_palette_emits_four_colors_and_validates_foreground() {
+        let palette = Palette4 {
+            colors: [Color::Black, Color::DarkGrey, Color::LightGrey, Color::White],
+        };
         let build = Intro::new("intro_main")
             .resource_encoded("act1", &demo_with_frames(1))
             .script(|resources, script| {
                 let act1 = resources.get("act1")?;
                 script.load(act1);
                 script.wait_loaded();
-                script.palette_multicolor(Color::Black, Color::DarkGrey, Color::LightGrey, Color::White);
+                script.palette_multicolor(palette);
                 script.play(act1);
                 Ok(())
             })
             .unwrap();
-        assert!(build.sequence.steps.iter().any(|step| matches!(
-            step,
-            SequenceStep::SetPaletteMulticolor {
-                background: Color::Black,
-                color1: Color::DarkGrey,
-                color2: Color::LightGrey,
-                foreground: Color::White
-            }
-        )));
+        assert!(build
+            .sequence
+            .steps
+            .iter()
+            .any(|step| matches!(step, SequenceStep::SetPaletteMulticolor { palette: p } if *p == palette)));
 
         let application = build_application(&build.plan, &build.sequence, "intro_main", false).unwrap();
         let source = DasmGenerator::default().generate(application).unwrap();
@@ -1208,9 +1200,12 @@ mod tests {
             "  lda #$01\n  sta PALETTE_FOREGROUND\n  lda #$00\n  ldx #$0B\n  ldy #$0F\n  jsr engine__set_palette_multicolor"
         ));
 
+        let grey_foreground = Palette4 {
+            colors: [Color::Black, Color::DarkGrey, Color::LightGrey, Color::Grey],
+        };
         let error = Intro::new("intro_main")
             .script(|_: &IntroResources<&'static str>, script| {
-                script.palette_multicolor(Color::Black, Color::DarkGrey, Color::LightGrey, Color::Grey);
+                script.palette_multicolor(grey_foreground);
                 Ok(())
             })
             .unwrap_err();
@@ -1352,7 +1347,9 @@ mod tests {
                 let act1 = resources.get("act1")?;
                 script.repeat_count(2, |body| {
                     body.play(act1);
-                    body.palette_multicolor(Color::Black, Color::DarkGrey, Color::LightGrey, Color::White);
+                    body.palette_multicolor(Palette4 {
+                        colors: [Color::Black, Color::DarkGrey, Color::LightGrey, Color::White],
+                    });
                 });
                 Ok(())
             })

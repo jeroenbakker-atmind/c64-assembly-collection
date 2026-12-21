@@ -236,18 +236,14 @@ impl<'a> SequenceEmitter<'a> {
                         .ldx_imm(u8::from(*foreground))
                         .jsr_addr("engine__set_palette_single");
                 }
-                SequenceStep::SetPaletteMulticolor {
-                    background,
-                    color1,
-                    color2,
-                    foreground,
-                } => {
+                SequenceStep::SetPaletteMulticolor { palette } => {
+                    let [background, color1, color2, foreground] = palette.colors;
                     builder
-                        .lda_imm(u8::from(*foreground))
+                        .lda_imm(u8::from(foreground))
                         .sta_addr("PALETTE_FOREGROUND")
-                        .lda_imm(u8::from(*background))
-                        .ldx_imm(u8::from(*color1))
-                        .ldy_imm(u8::from(*color2))
+                        .lda_imm(u8::from(background))
+                        .ldx_imm(u8::from(color1))
+                        .ldy_imm(u8::from(color2))
                         .jsr_addr("engine__set_palette_multicolor");
                 }
                 SequenceStep::RepeatCount { count, prelude, body } => {
@@ -494,17 +490,13 @@ impl<'a> SequenceEmitter<'a> {
                     lines.push(format!("    ldx #${:02X}", u8::from(*foreground)));
                     lines.push("    jsr engine__set_palette_single".to_string());
                 }
-                SequenceStep::SetPaletteMulticolor {
-                    background,
-                    color1,
-                    color2,
-                    foreground,
-                } => {
-                    lines.push(format!("    lda #${:02X}", u8::from(*foreground)));
+                SequenceStep::SetPaletteMulticolor { palette } => {
+                    let [background, color1, color2, foreground] = palette.colors;
+                    lines.push(format!("    lda #${:02X}", u8::from(foreground)));
                     lines.push("    sta PALETTE_FOREGROUND".to_string());
-                    lines.push(format!("    lda #${:02X}", u8::from(*background)));
-                    lines.push(format!("    ldx #${:02X}", u8::from(*color1)));
-                    lines.push(format!("    ldy #${:02X}", u8::from(*color2)));
+                    lines.push(format!("    lda #${:02X}", u8::from(background)));
+                    lines.push(format!("    ldx #${:02X}", u8::from(color1)));
+                    lines.push(format!("    ldy #${:02X}", u8::from(color2)));
                     lines.push("    jsr engine__set_palette_multicolor".to_string());
                 }
                 SequenceStep::RepeatCount { count, prelude, body } => {
@@ -720,13 +712,13 @@ fn validate_steps(steps: &[SequenceStep], active: &mut Option<ResourceId>, in_lo
                     ));
                 }
             }
-            SequenceStep::SetPaletteMulticolor { foreground, .. } => {
+            SequenceStep::SetPaletteMulticolor { palette } => {
                 if in_loop {
                     return Err(EmitError::Validation(
                         "SetPaletteMulticolor must not appear in a loop body".to_string(),
                     ));
                 }
-                if u8::from(*foreground) > 7 {
+                if u8::from(palette.colors[3]) > 7 {
                     return Err(EmitError::Validation(
                         "SetPaletteMulticolor foreground must be a colour in 0..=7".to_string(),
                     ));

@@ -30,6 +30,7 @@ use c64::{
     image_converter::{DitheredText, DitheringMode, ImageConverter, MulticolorText},
     image_io::read_png::try_read_png,
 };
+use c64_colors::palette::Palette4;
 
 /// How a frame resource's greyscale image data is interpreted by the VIC-II.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -42,27 +43,38 @@ pub enum ResourceMode {
     /// Single-colour text mode with 4x4 ordered dithering. The charset stores
     /// one bit per 2x2 pixel block, so the dither decision is made per block.
     BlackWhiteBayer4x4,
-    /// Multicolour text mode with four luminance levels.
-    Multicolor,
-    /// Multicolour text mode with 2x2 ordered dithering.
-    MulticolorBayer2x2,
-    /// Multicolour text mode with 4x4 ordered dithering.
-    MulticolorBayer4x4,
+    /// Multicolour text mode quantized against `palette`, with no dithering.
+    Multicolor(Palette4),
+    /// Multicolour text mode with 2x2 ordered dithering against `palette`.
+    MulticolorBayer2x2(Palette4),
+    /// Multicolour text mode with 4x4 ordered dithering against `palette`.
+    MulticolorBayer4x4(Palette4),
 }
 
 impl ResourceMode {
     pub fn is_multicolor(self) -> bool {
         matches!(
             self,
-            ResourceMode::Multicolor | ResourceMode::MulticolorBayer2x2 | ResourceMode::MulticolorBayer4x4
+            ResourceMode::Multicolor(_) | ResourceMode::MulticolorBayer2x2(_) | ResourceMode::MulticolorBayer4x4(_)
         )
+    }
+
+    /// The playback colours a multicolour mode quantizes against, or `None`
+    /// for the single-colour modes.
+    fn palette(self) -> Option<Palette4> {
+        match self {
+            ResourceMode::Multicolor(palette)
+            | ResourceMode::MulticolorBayer2x2(palette)
+            | ResourceMode::MulticolorBayer4x4(palette) => Some(palette),
+            ResourceMode::BlackWhite | ResourceMode::BlackWhiteBayer2x2 | ResourceMode::BlackWhiteBayer4x4 => None,
+        }
     }
 
     fn dithering(self) -> DitheringMode {
         match self {
-            ResourceMode::BlackWhite | ResourceMode::Multicolor => DitheringMode::None,
-            ResourceMode::BlackWhiteBayer2x2 | ResourceMode::MulticolorBayer2x2 => DitheringMode::Bayer2x2,
-            ResourceMode::BlackWhiteBayer4x4 | ResourceMode::MulticolorBayer4x4 => DitheringMode::Bayer4x4,
+            ResourceMode::BlackWhite | ResourceMode::Multicolor(_) => DitheringMode::None,
+            ResourceMode::BlackWhiteBayer2x2 | ResourceMode::MulticolorBayer2x2(_) => DitheringMode::Bayer2x2,
+            ResourceMode::BlackWhiteBayer4x4 | ResourceMode::MulticolorBayer4x4(_) => DitheringMode::Bayer4x4,
         }
     }
 }
@@ -73,9 +85,9 @@ impl fmt::Display for ResourceMode {
             ResourceMode::BlackWhite => "black-and-white",
             ResourceMode::BlackWhiteBayer2x2 => "black-and-white Bayer 2x2",
             ResourceMode::BlackWhiteBayer4x4 => "black-and-white Bayer 4x4",
-            ResourceMode::Multicolor => "multicolour",
-            ResourceMode::MulticolorBayer2x2 => "multicolour Bayer 2x2",
-            ResourceMode::MulticolorBayer4x4 => "multicolour Bayer 4x4",
+            ResourceMode::Multicolor(_) => "multicolour",
+            ResourceMode::MulticolorBayer2x2(_) => "multicolour Bayer 2x2",
+            ResourceMode::MulticolorBayer4x4(_) => "multicolour Bayer 4x4",
         })
     }
 }
@@ -373,8 +385,8 @@ pub fn encode_render_resource(
                 height: image.height,
             });
         }
-        let converted = if mode.is_multicolor() {
-            MulticolorText::new(mode.dithering()).convert(&image)
+        let converted = if let Some(palette) = mode.palette() {
+            MulticolorText::new(mode.dithering(), palette).convert(&image)
         } else {
             DitheredText::new(mode.dithering()).convert(&image)
         };
@@ -1036,8 +1048,15 @@ fn build_frames_static_with_dynamic_charset(
 mod tests {
     use super::*;
     use c64::image_container::SRGBImageContainer;
-    use c64_colors::colors::SRGB;
+    use c64_colors::colors::{Color, SRGB};
     use std::time::{SystemTime, UNIX_EPOCH};
+
+    /// A four-shade greyscale playback palette: luminances 0, 51, 187, 255.
+    fn greyscale() -> Palette4 {
+        Palette4 {
+            colors: [Color::Black, Color::DarkGrey, Color::LightGrey, Color::White],
+        }
+    }
 
     fn temp_dir(tag: &str) -> PathBuf {
         let nanos = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
@@ -1313,10 +1332,11 @@ mod tests {
             .map(|path| crate::render_resource::try_read_png(path).unwrap())
             .collect::<Vec<_>>();
 
+        let palette = greyscale();
         for mode in [
-            ResourceMode::Multicolor,
-            ResourceMode::MulticolorBayer2x2,
-            ResourceMode::MulticolorBayer4x4,
+            ResourceMode::Multicolor(palette),
+            ResourceMode::MulticolorBayer2x2(palette),
+            ResourceMode::MulticolorBayer4x4(palette),
         ] {
             let encoded = encode_render_resource(&resource, mode, &ResourceUsage::default()).unwrap();
             assert_eq!(encoded.frames.char_encoding, CharEncoding::OneByTwo);
@@ -1342,7 +1362,7 @@ mod tests {
 
             let expected = source_images
                 .iter()
-                .map(|image| MulticolorText::new(mode.dithering()).convert(image))
+                .map(|image| MulticolorText::new(mode.dithering(), palette).convert(image))
                 .collect::<Vec<_>>();
             let bytes = encoded.frames.build();
             let states = crate::evaluator::evaluate(&bytes);
@@ -1388,9 +1408,14 @@ mod tests {
         let path = temp_dir("multicolor-size");
         write_test_png(&path.join("0001.png"), 320, 200, |_, _| SRGB::from_rgb(0, 0, 0));
 
+        let palette = greyscale();
         let resource = RenderResource::from_path(&path).unwrap();
-        let error =
-            encode_render_resource(&resource, ResourceMode::MulticolorBayer2x2, &ResourceUsage::default()).unwrap_err();
+        let error = encode_render_resource(
+            &resource,
+            ResourceMode::MulticolorBayer2x2(palette),
+            &ResourceUsage::default(),
+        )
+        .unwrap_err();
         match error {
             RenderResourceError::InvalidFrameSizeForMode {
                 path: frame_path,
@@ -1400,15 +1425,19 @@ mod tests {
             } => {
                 assert_eq!(frame_path, path.join("0001.png"));
                 assert_eq!((width, height), (320, 200));
-                assert_eq!(mode, ResourceMode::MulticolorBayer2x2);
+                assert_eq!(mode, ResourceMode::MulticolorBayer2x2(palette));
             }
             other => panic!("unexpected error: {other}"),
         }
 
         write_test_png(&path.join("0001.png"), 160, 100, |_, _| SRGB::from_rgb(0, 0, 0));
         let resource = RenderResource::from_path(&path).unwrap();
-        let encoded =
-            encode_render_resource(&resource, ResourceMode::MulticolorBayer2x2, &ResourceUsage::default()).unwrap();
+        let encoded = encode_render_resource(
+            &resource,
+            ResourceMode::MulticolorBayer2x2(palette),
+            &ResourceUsage::default(),
+        )
+        .unwrap();
         assert_eq!(encoded.frames.frames.len(), 1);
 
         fs::remove_dir_all(path).unwrap();

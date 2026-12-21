@@ -1,6 +1,7 @@
 use std::{fmt, path::Path};
 
 use c64_colors::colors::Color;
+use c64_colors::palette::Palette4;
 use c64_encoder::intro::{Condition, Intro, IntroError, ResourceMode};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -55,7 +56,9 @@ fn build_dev_disk() -> Result<(), IntroError> {
             });
             script.play(act1);
             // Act 2 uses a four-shade greyscale multicolour palette.
-            script.palette_multicolor(Color::Black, Color::DarkGrey, Color::LightGrey, Color::White);
+            script.palette_multicolor(Palette4 {
+                colors: [Color::Black, Color::DarkGrey, Color::LightGrey, Color::White],
+            });
             script.play(act2);
             Ok(())
         })?

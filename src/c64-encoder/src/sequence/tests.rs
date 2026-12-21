@@ -2,6 +2,7 @@ use std::collections::HashSet;
 
 use c64_assembler::{instruction::operation::Operation, memory::address_mode::AddressMode, Instructions};
 use c64_colors::colors::Color;
+use c64_colors::palette::Palette4;
 
 use crate::{
     builder::{frame::FrameBuilder, frames::EncodedFrames},
@@ -231,7 +232,9 @@ fn validation_rejects_palette_inside_a_repeat() {
     let until = Sequence::new("bad")
         .init()
         .repeat_until(Condition::DiskTurned, |body| {
-            body.palette_multicolor(Color::Black, Color::DarkGrey, Color::LightGrey, Color::White)
+            body.palette_multicolor(Palette4 {
+                colors: [Color::Black, Color::DarkGrey, Color::LightGrey, Color::White],
+            })
         })
         .end();
     assert!(SequenceEmitter::validate(&until).is_err());
@@ -258,7 +261,9 @@ fn multicolor_palette_step_emits_expected_runtime_call_and_validates_foreground(
     let plan = example_plan();
     let sequence = Sequence::new("palette")
         .init()
-        .palette_multicolor(Color::Black, Color::DarkGrey, Color::LightGrey, Color::White)
+        .palette_multicolor(Palette4 {
+            colors: [Color::Black, Color::DarkGrey, Color::LightGrey, Color::White],
+        })
         .play(plan.id("act1_p0"), 0, 10)
         .end();
 
@@ -271,7 +276,9 @@ fn multicolor_palette_step_emits_expected_runtime_call_and_validates_foreground(
 
     let invalid = Sequence::new("bad")
         .init()
-        .palette_multicolor(Color::Black, Color::DarkGrey, Color::LightGrey, Color::Grey)
+        .palette_multicolor(Palette4 {
+            colors: [Color::Black, Color::DarkGrey, Color::LightGrey, Color::Grey],
+        })
         .end();
     assert!(SequenceEmitter::validate(&invalid).is_err());
 }
@@ -866,7 +873,9 @@ fn planning_and_resolution_ignore_palette_steps() {
         .load(id)
         .wait_loaded()
         .play(id, 0, 3)
-        .palette_multicolor(Color::LightBlue, Color::Blue, Color::DarkGrey, Color::Yellow)
+        .palette_multicolor(Palette4 {
+            colors: [Color::LightBlue, Color::Blue, Color::DarkGrey, Color::Yellow],
+        })
         .play(id, 0, 1)
         .end();
 
