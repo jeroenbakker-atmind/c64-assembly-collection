@@ -1679,4 +1679,72 @@ mod tests {
             .iter()
             .any(|entry| entry.strategy == BridgeStrategy::Absolute));
     }
+
+    #[test]
+    fn temp_diagnose_act1_repeat_seam() {
+        let resource_path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../resources/render/001/");
+        if !resource_path.is_dir() {
+            eprintln!("SKIP: resource not found at {}", resource_path.display());
+            return;
+        }
+
+        let palette = Palette4 {
+            colors: [Color::Black, Color::Green, Color::LightGreen, Color::White],
+        };
+
+        let build = Intro::new("intro_main")
+            .drive_ready_refreshes(20)
+            .allow_absolute_entry(true)
+            .resource("act1", &resource_path, ResourceMode::MulticolorBayer2x2(palette))
+            .script(|resources, script| {
+                let act1 = resources.get("act1")?;
+                script.load(act1);
+                script.wait_loaded();
+                script.palette_multicolor(palette);
+                script.repeat_count(2, |body| {
+                    body.play(act1);
+                });
+                Ok(())
+            })
+            .unwrap();
+
+        eprintln!("=== generated entries ===");
+        for entry in &build.plan.entries {
+            eprintln!(
+                "  {}@{} from {:?} -> strategy {:?} ({} bytes)",
+                entry.target_name, entry.target_offset, entry.from, entry.strategy, entry.bytes
+            );
+        }
+
+        let act1 = build.plan.resources.iter().find(|r| r.name == "act1").unwrap();
+        let layout = act1.frame_source.as_ref().unwrap().layout.as_ref().unwrap();
+        let last = layout.frame_count as usize;
+        let s_last = &layout.states[last];
+        let s_1 = &layout.states[1];
+
+        let changed: std::collections::BTreeSet<u8> = (0..256)
+            .filter(|&slot| s_last.charset[slot] != s_1.charset[slot])
+            .map(|slot| slot as u8)
+            .collect();
+        let from_used: std::collections::BTreeSet<u8> = s_last.screen.iter().copied().collect();
+        let to_used: std::collections::BTreeSet<u8> = s_1.screen.iter().copied().collect();
+
+        eprintln!("=== repeat seam S[{last}] -> S[1] ===");
+        eprintln!("  frame_count: {}", layout.frame_count);
+        eprintln!("  changed charset slots: {} {:?}", changed.len(), changed);
+        eprintln!("  from_used slots: {} {:?}", from_used.len(), from_used);
+        eprintln!("  to_used slots: {} {:?}", to_used.len(), to_used);
+        eprintln!(
+            "  CharsetThenScreen safe (changed disjoint from_used): {}",
+            changed.is_disjoint(&from_used)
+        );
+        eprintln!(
+            "  ScreenThenCharset safe (changed disjoint to_used): {}",
+            changed.is_disjoint(&to_used)
+        );
+        eprintln!(
+            "  bridge possible: {}",
+            changed.is_disjoint(&from_used) || changed.is_disjoint(&to_used)
+        );
+    }
 }

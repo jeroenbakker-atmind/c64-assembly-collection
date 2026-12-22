@@ -4,6 +4,18 @@ use crate::image_container::{bit_char::BitCharImage, Image};
 
 use super::{dithered_text::DitheringMode, ImageConverter};
 
+/// The luminance range between two adjacent palette colours, together with
+/// where an input luminance interpolates inside it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Section {
+    /// Palette index of the darker bounding colour.
+    dark: u8,
+    /// Palette index of the lighter bounding colour.
+    light: u8,
+    /// Interpolated position within the section: 0 at `dark`, 255 at `light`.
+    interpolation: u8,
+}
+
 /// Convert a 160x100 image to VIC-II multicolor text glyphs.
 ///
 /// The native multicolor colour raster is 160x200 (four double-width pixels per
@@ -14,36 +26,95 @@ pub struct MulticolorText {
     pub dithering: DitheringMode,
     /// The four playback colours the image is quantized against.
     pub palette: Palette4,
+    /// Per-luminance section lookup, built once from the palette.
+    sections: [Section; 256],
 }
 
 impl MulticolorText {
     pub fn new(dithering: DitheringMode, palette: Palette4) -> Self {
-        Self { dithering, palette }
+        Self {
+            dithering,
+            palette,
+            sections: section_lut(&palette),
+        }
     }
 
     fn quantize(&self, luma: u8, x: usize, y: usize) -> u8 {
-        // The palette's luminances are the quantization targets. Sort them to
-        // find the local gap around this pixel's luminance; that gap is the
-        // dither step.
-        let mut luminances = self.palette.colors.map(|color| color.luminance());
-        luminances.sort_unstable();
-
-        // The dither step is the gap between the two colours this pixel sits
-        // between; different colour pairs give different steps. Pixels outside
-        // the full luminance range get no dithering (step 0).
-        let step = luminances
-            .windows(2)
-            .find(|pair| (pair[0] as u16) <= luma as u16 && (luma as u16) <= (pair[1] as u16))
-            .map(|pair| (pair[1] as i32) - (pair[0] as i32))
-            .unwrap_or(0);
-
-        // The Bayer threshold shifts the decision by up to half that gap.
-        let offset = (self.dithering.threshold(x, y) as i32 - 128) * step / 255;
-        let effective = (luma as i32 + offset).clamp(0, 255) as u8;
-
-        // The palette colour whose luminance is nearest to the shifted value wins.
-        self.palette.get_nearest_color_index_by_luminance(effective)
+        let section = self.sections[luma as usize];
+        // The dither threshold decides which bounding colour wins: as the
+        // luminance climbs through a section the interpolation rises, so a
+        // larger share of pixels pick the lighter colour and the reproduced
+        // gradient can band but never step back. With no dithering the
+        // threshold is the flat 127 mid-point, which picks the nearest colour.
+        if self.dithering.threshold(x, y) as u32 >= 255 - section.interpolation as u32 {
+            section.light
+        } else {
+            section.dark
+        }
     }
+}
+
+/// Map every input luminance (0..=255) to the two palette colours it
+/// interpolates between and its position inside that section.
+///
+/// Luminances outside the palette's range collapse onto a single colour
+/// (`dark == light`), so they reproduce without dithering. The table depends
+/// only on the palette, so it works with any dither pattern.
+fn section_lut(palette: &Palette4) -> [Section; 256] {
+    // Sort the palette colours by luminance, keeping their palette indices.
+    let mut sorted: Vec<(u8, u8)> = palette
+        .colors
+        .iter()
+        .enumerate()
+        .map(|(index, color)| (color.luminance(), index as u8))
+        .collect();
+    sorted.sort_unstable_by_key(|(luminance, _)| *luminance);
+
+    let (darkest, darkest_index) = sorted[0];
+    let (lightest, lightest_index) = sorted[3];
+
+    let mut lut = [Section {
+        dark: 0,
+        light: 0,
+        interpolation: 0,
+    }; 256];
+    for luma in 0..=255u8 {
+        // Outside the palette's range: reproduce the nearest edge colour.
+        if luma <= darkest {
+            lut[luma as usize] = Section {
+                dark: darkest_index,
+                light: darkest_index,
+                interpolation: 0,
+            };
+        } else if luma >= lightest {
+            lut[luma as usize] = Section {
+                dark: lightest_index,
+                light: lightest_index,
+                interpolation: 0,
+            };
+        } else {
+            // Inside the range: the section this luminance falls in.
+            for pair in sorted.windows(2) {
+                let (dark_luma, dark) = pair[0];
+                let (light_luma, light) = pair[1];
+                if (dark_luma as u16) <= luma as u16 && (luma as u16) <= (light_luma as u16) {
+                    let gap = (light_luma - dark_luma) as u32;
+                    let interpolation = if gap == 0 {
+                        0
+                    } else {
+                        ((luma as u32 - dark_luma as u32) * 255 / gap) as u8
+                    };
+                    lut[luma as usize] = Section {
+                        dark,
+                        light,
+                        interpolation,
+                    };
+                    break;
+                }
+            }
+        }
+    }
+    lut
 }
 
 impl ImageConverter for MulticolorText {
@@ -170,6 +241,48 @@ mod tests {
             (0..4).map(|x| result.get_multicolor_pixel(x, 2)).collect::<Vec<_>>(),
             vec![1, 0, 1, 0]
         );
+    }
+
+    #[test]
+    fn gradient_still_progresses_after_multicolor_encoding() {
+        // Office palette: Black, Green, LightGreen, White — the palette of the
+        // disk where gradient banding was seen.
+        let palette = Palette4 {
+            colors: [Color::Black, Color::Green, Color::LightGreen, Color::White],
+        };
+
+        for (mode, tile) in [(DitheringMode::Bayer2x2, 2usize), (DitheringMode::Bayer4x4, 4)] {
+            // Horizontal gradient: luminance = x * 2, clamped to 255.
+            let input = image(160, 100, |x, _| {
+                let value = (x * 2).min(255) as u8;
+                SRGB::from_rgb(value, value, value)
+            });
+            let result = MulticolorText::new(mode, palette).convert(&input);
+
+            // Render: map each source pixel's palette index back to its
+            // colour, and average each full dither tile over all rows into
+            // one effective luminance. Individual columns legitimately
+            // oscillate — they only sample their own subset of the Bayer
+            // thresholds — so the tile is the scale at which ordered
+            // dithering reproduces luminance.
+            let luminances: Vec<u8> = (0..160 / tile)
+                .map(|block| {
+                    let mut total = 0u32;
+                    for dx in 0..tile {
+                        for y in 0..100 {
+                            let pixel = result.get_multicolor_pixel(block * tile + dx, y * 2);
+                            total += palette.get_srgb_color(pixel).luminance() as u32;
+                        }
+                    }
+                    (total / (tile as u32 * 100)) as u8
+                })
+                .collect();
+
+            // The dither may band, but the gradient must never step back.
+            for pair in luminances.windows(2) {
+                assert!(pair[1] >= pair[0], "{mode:?} gradient steps back: {luminances:?}");
+            }
+        }
     }
 
     #[test]

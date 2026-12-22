@@ -19,7 +19,7 @@ impl DitherPattern for Bayer2x2 {
         let dither_x = pixel_x % 2;
         let dither_y = pixel_y % 2;
         let dither_offset = dither_x + dither_y * 2;
-        [32, 224, 160, 96][dither_offset]
+        [32, 160, 224, 96][dither_offset]
     }
 }
 
