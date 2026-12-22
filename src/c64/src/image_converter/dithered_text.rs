@@ -11,13 +11,9 @@ pub enum DitheringMode {
     /// snaps to the palette colour with the nearest luminance.
     #[default]
     None,
-    /// Bayer 2x2 ordered dithering. Single-colour text applies it per 2x2
-    /// pixel block, because its charset stores one bit per block; multicolour
-    /// applies it per pixel.
+    /// Bayer 2x2 ordered dithering, applied per pixel.
     Bayer2x2,
-    /// Bayer 4x4 ordered dithering. Single-colour text applies it per 2x2
-    /// pixel block, because its charset stores one bit per block; multicolour
-    /// applies it per pixel.
+    /// Bayer 4x4 ordered dithering, applied per pixel.
     Bayer4x4,
 }
 
@@ -43,42 +39,16 @@ impl DitheredText {
     fn convert_320x200(&self, input: &dyn Image) -> BitCharImage {
         let mut bit_char_image = BitCharImage::new(320 / 8, 200 / 8);
 
-        match self.dithering {
-            // Single-colour text stores one bit per 2x2 pixel block, so a
-            // pixel-level pattern would be flattened by the charset encoding.
-            // The dither decision is made per 2x2 block instead: the block's
-            // average luma is compared with the Bayer threshold at the block
-            // position (the matrix tiles over the block grid), and all four
-            // pixels of the block are set or left clear together.
-            DitheringMode::Bayer2x2 | DitheringMode::Bayer4x4 => {
-                for block_y in 0..100 {
-                    for block_x in 0..160 {
-                        let luma = (0..2)
-                            .flat_map(|dy| {
-                                (0..2).map(move |dx| {
-                                    input.get_pixel_color(block_x * 2 + dx, block_y * 2 + dy).luminance() as u32
-                                })
-                            })
-                            .sum::<u32>()
-                            / 4;
-                        if (luma as u8) > self.dithering.threshold(block_x, block_y) {
-                            for dy in 0..2 {
-                                for dx in 0..2 {
-                                    bit_char_image.set_pixel_color(block_x * 2 + dx, block_y * 2 + dy);
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-            DitheringMode::None => {
-                for y in 0..200 {
-                    for x in 0..320 {
-                        let c = input.get_pixel_color(x, y);
-                        if c.luminance() > self.dithering.threshold(x, y) {
-                            bit_char_image.set_pixel_color(x, y);
-                        }
-                    }
+        // Single-colour text is a 320x200 one-bit-per-pixel raster, so the
+        // dither decision is made per pixel: the pixel's luma is compared
+        // with the threshold at its own position. Without dithering the
+        // threshold is the flat 127 cut-off; the Bayer patterns tile over the
+        // pixel grid for fine-grained ordered dithering.
+        for y in 0..200 {
+            for x in 0..320 {
+                let c = input.get_pixel_color(x, y);
+                if c.luminance() > self.dithering.threshold(x, y) {
+                    bit_char_image.set_pixel_color(x, y);
                 }
             }
         }
@@ -187,60 +157,55 @@ mod tests {
     }
 
     #[test]
-    fn bayer_2x2_sets_whole_2x2_blocks() {
-        let input = image(320, 200, |_, _| SRGB::from_rgb(64, 64, 64));
+    fn bayer_2x2_dithers_per_pixel() {
+        // Luma 120 sits strictly between the 96 and 160 thresholds, so the
+        // pattern is the same regardless of how the 2x2 matrix is oriented:
+        // the 32 and 96 pixels are set, the 160 and 224 pixels stay clear.
+        let input = image(320, 200, |_, _| SRGB::from_rgb(120, 120, 120));
         let result = DitheredText::new(DitheringMode::Bayer2x2).convert(&input);
 
-        // The block at (0, 0) has luma 64, above the Bayer threshold 32 at
-        // that block position, so all four of its pixels are set.
         assert!(result.get_pixel_color(0, 0).r > 0x7F);
-        assert!(result.get_pixel_color(1, 0).r > 0x7F);
-        assert!(result.get_pixel_color(0, 1).r > 0x7F);
         assert!(result.get_pixel_color(1, 1).r > 0x7F);
-        // The neighbouring blocks stay clear: 64 is not above 224, 160 or 96.
-        assert!(result.get_pixel_color(2, 0).r <= 0x7F);
-        assert!(result.get_pixel_color(3, 0).r <= 0x7F);
-        assert!(result.get_pixel_color(0, 2).r <= 0x7F);
-        assert!(result.get_pixel_color(1, 3).r <= 0x7F);
-        assert!(result.get_pixel_color(2, 2).r <= 0x7F);
+        // The matrix tiles over the pixel grid: (2, 0) repeats (0, 0).
+        assert!(result.get_pixel_color(2, 0).r > 0x7F);
+        assert!(result.get_pixel_color(1, 0).r <= 0x7F);
+        assert!(result.get_pixel_color(0, 1).r <= 0x7F);
     }
 
     #[test]
-    fn bayer_4x4_sets_whole_2x2_blocks() {
+    fn bayer_4x4_dithers_per_pixel() {
         let input = image(320, 200, |_, _| SRGB::from_rgb(100, 100, 100));
         let result = DitheredText::new(DitheringMode::Bayer4x4).convert(&input);
 
-        // Blocks (0,0), (2,0) and (1,1) have luma 100, above their thresholds
-        // 8, 40 and 72; blocks (1,0), (3,0), (0,1) stay below 136, 168, 200.
+        // Pixels whose Bayer threshold is below luma 100 are set: 8 at (0,0),
+        // 40 at (2,0), 72 at (1,1), 56 at (0,2), 24 at (2,2) and 88 at
+        // (3,3); the rest (136, 200, ...) stay clear.
         assert!(result.get_pixel_color(0, 0).r > 0x7F);
+        assert!(result.get_pixel_color(2, 0).r > 0x7F);
         assert!(result.get_pixel_color(1, 1).r > 0x7F);
-        assert!(result.get_pixel_color(4, 0).r > 0x7F);
-        assert!(result.get_pixel_color(5, 1).r > 0x7F);
+        assert!(result.get_pixel_color(0, 2).r > 0x7F);
         assert!(result.get_pixel_color(2, 2).r > 0x7F);
         assert!(result.get_pixel_color(3, 3).r > 0x7F);
-        assert!(result.get_pixel_color(2, 0).r <= 0x7F);
+        assert!(result.get_pixel_color(1, 0).r <= 0x7F);
+        assert!(result.get_pixel_color(0, 1).r <= 0x7F);
         assert!(result.get_pixel_color(3, 1).r <= 0x7F);
-        assert!(result.get_pixel_color(6, 0).r <= 0x7F);
-        assert!(result.get_pixel_color(0, 2).r <= 0x7F);
-        assert!(result.get_pixel_color(1, 3).r <= 0x7F);
     }
 
     #[test]
-    fn bayer_160x100_dithers_per_block_after_rescaling_to_320x200() {
+    fn bayer_160x100_dithers_per_pixel_after_rescaling_to_320x200() {
         let input = image(160, 100, |_, _| SRGB::from_rgb(100, 100, 100));
         let result = DitheredText::new(DitheringMode::Bayer2x2).convert(&input);
 
-        // Each source pixel becomes one 2x2 block that is set or clear as a
-        // whole: the Bayer matrix tiles over the block grid. Block (0,0) has
-        // luma 100 above threshold 32, block (1,1) above threshold 96, while
-        // blocks (1,0) and (0,1) stay below 224 and 160.
+        // Rescaling replicates each source pixel into a 2x2 block, then the
+        // Bayer pattern tiles over the pixel grid: within every block the
+        // pixels at thresholds 32 and 96 are set, the pixels at 160 and 224
+        // stay clear.
         assert!(result.get_pixel_color(0, 0).r > 0x7F);
         assert!(result.get_pixel_color(1, 1).r > 0x7F);
+        // The pattern tiles across the rescaled grid.
         assert!(result.get_pixel_color(2, 2).r > 0x7F);
         assert!(result.get_pixel_color(3, 3).r > 0x7F);
-        assert!(result.get_pixel_color(2, 0).r <= 0x7F);
-        assert!(result.get_pixel_color(3, 1).r <= 0x7F);
-        assert!(result.get_pixel_color(0, 2).r <= 0x7F);
-        assert!(result.get_pixel_color(1, 3).r <= 0x7F);
+        assert!(result.get_pixel_color(1, 0).r <= 0x7F);
+        assert!(result.get_pixel_color(0, 1).r <= 0x7F);
     }
 }

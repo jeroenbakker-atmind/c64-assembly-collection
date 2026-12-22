@@ -6,7 +6,7 @@ use std::{
 
 use crate::{
     builder::{frame::FrameBuilder, frames::EncodedFrames},
-    charmap::encoding::CharEncoding,
+    charmap::encoding::{best_encoding, CharEncoding},
     command::{
         update_chars::{UpdateChar, UpdateCharsU16Encoded},
         update_chars_1x1::{UpdateChar1x1, UpdateChars1x1Encoded},
@@ -38,11 +38,9 @@ use c64_colors::palette::Palette4;
 pub enum ResourceMode {
     /// Single-colour text mode, bright pixels above 127.
     BlackWhite,
-    /// Single-colour text mode with 2x2 ordered dithering. The charset stores
-    /// one bit per 2x2 pixel block, so the dither decision is made per block.
+    /// Single-colour text mode with 2x2 ordered dithering, applied per pixel.
     BlackWhiteBayer2x2,
-    /// Single-colour text mode with 4x4 ordered dithering. The charset stores
-    /// one bit per 2x2 pixel block, so the dither decision is made per block.
+    /// Single-colour text mode with 4x4 ordered dithering, applied per pixel.
     BlackWhiteBayer4x4,
     /// Multicolour text mode quantized against `palette`, with no dithering.
     Multicolor(Palette4),
@@ -394,11 +392,12 @@ pub fn encode_render_resource(
         images.push(converted);
     }
 
-    let char_encoding = if mode.is_multicolor() {
-        CharEncoding::OneByTwo
-    } else {
-        CharEncoding::TwoByTwo
-    };
+    // Pick the most compressed charset encoding that represents every glyph in
+    // the resource losslessly: 2x2 blocks, then 1x2 rows, then the raw 1x1
+    // glyph. Per-pixel dithered glyphs fit neither compression and select 1x1,
+    // so their detail survives to the charset; multicolour glyphs have
+    // duplicated rows and select 1x2.
+    let char_encoding = best_encoding(images.iter().flat_map(|image| image.chars.iter().copied()));
     let possible_strategies = Strategy::all_possible_strategies(&images);
     let mut best_frames = None;
     let mut best_size = usize::MAX;
@@ -1396,6 +1395,78 @@ mod tests {
     }
 
     #[test]
+    fn blackwhite_dithered_resources_encode_with_1x1_commands_and_round_trip() {
+        use crate::command::Command;
+
+        let path = temp_dir("blackwhite-roundtrip");
+        for frame in [1usize, 2usize] {
+            write_test_png(&path.join(format!("{frame:04}.png")), 320, 200, |x, y| {
+                // Uniform grey regions: the Bayer pattern tiles within each 8px
+                // cell, so every cell of a region shares one per-pixel dithered
+                // glyph (the charset stays fine-grained) while the screen is a
+                // run-length-friendly block layout.
+                let level = [40, 100, 160, 220][(x / 64 + y / 64 + frame) % 4];
+                SRGB::from_rgb(level, level, level)
+            });
+        }
+        let resource = RenderResource::from_path(&path).unwrap();
+        let source_images = resource
+            .frame_paths
+            .iter()
+            .map(|path| crate::render_resource::try_read_png(path).unwrap())
+            .collect::<Vec<_>>();
+
+        for mode in [ResourceMode::BlackWhiteBayer2x2, ResourceMode::BlackWhiteBayer4x4] {
+            let encoded = encode_render_resource(&resource, mode, &ResourceUsage::default()).unwrap();
+            // Per-pixel dithering fits neither block compression, so the
+            // generalized selection must pick the raw encoding.
+            assert_eq!(encoded.frames.char_encoding, CharEncoding::OneByOne);
+            let mut saw_1x1 = false;
+            for frame in &encoded.frames.frames {
+                for command in &frame.commands {
+                    assert!(
+                        !matches!(
+                            command,
+                            Command::UpdateCharsU16Encoded(_)
+                                | Command::UpdateCharsRangedU16Encoded(_)
+                                | Command::UpdateChars1x2Encoded(_)
+                                | Command::UpdateCharsRanged1x2Encoded(_)
+                        ),
+                        "{mode} emitted a compressed charset command for per-pixel dither"
+                    );
+                    if matches!(
+                        command,
+                        Command::UpdateChars1x1Encoded(_) | Command::UpdateCharsRanged1x1Encoded(_)
+                    ) {
+                        saw_1x1 = true;
+                    }
+                }
+            }
+            assert!(saw_1x1, "{mode} did not emit a 1x1 charset command");
+
+            // The evaluator must reconstruct every per-pixel dithered glyph.
+            let expected = source_images
+                .iter()
+                .map(|image| DitheredText::new(mode.dithering()).convert(image))
+                .collect::<Vec<_>>();
+            let bytes = encoded.frames.build();
+            let states = crate::evaluator::evaluate(&bytes);
+            assert_eq!(states.len(), expected.len() + 1);
+            let last = states.last().unwrap();
+            for (offset, expected_glyph) in expected[1].chars.iter().enumerate() {
+                let screen_char = last.text_screen.screen_chars[offset];
+                assert_eq!(
+                    last.charset.glyph(screen_char),
+                    *expected_glyph,
+                    "{mode} lost dithered glyph at cell {offset}"
+                );
+            }
+        }
+
+        fs::remove_dir_all(path).unwrap();
+    }
+
+    #[test]
     fn encoding_rejects_unsupported_frame_sizes() {
         let path = temp_dir("bad-size");
         write_test_png(&path.join("0001.png"), 320, 100, |_, _| SRGB::from_rgb(0, 0, 0));
@@ -1533,17 +1604,20 @@ mod tests {
     }
 
     #[test]
-    fn bayer_dithered_glyphs_survive_the_charset_encoding() {
-        use crate::charmap::encoding::{decode_char, encode_char};
+    fn bayer_dithered_glyphs_select_the_raw_encoding_and_survive_it() {
+        use crate::charmap::encoding::{
+            best_encoding, decode_char, decode_char_1x1, encode_char, encode_char_1x1, CharEncoding,
+        };
 
-        // Single-colour text stores one bit per 2x2 pixel block, so dithered
-        // output must be block-uniform or the charset encoding would flatten
-        // the Bayer pattern into solid blocks.
+        // A grey gradient exercises every threshold in the Bayer matrix. The
+        // dither decision is per pixel, so the glyphs hold mixed 2x2 blocks and
+        // distinct rows: neither block compression can represent them, and the
+        // selection must fall back to the raw 1x1 encoding, which preserves the
+        // Bayer pattern instead of flattening it into solid blocks.
         for mode in [ResourceMode::BlackWhiteBayer2x2, ResourceMode::BlackWhiteBayer4x4] {
             let mut buffer = Vec::with_capacity(320 * 200);
             for y in 0..200 {
                 for x in 0..320 {
-                    // A grey gradient exercises every threshold in the matrix.
                     let value = ((x + y) % 256) as u8;
                     buffer.push(SRGB::from_rgb(value, value, value));
                 }
@@ -1554,11 +1628,29 @@ mod tests {
                 buffer,
             };
             let dithered = DitheredText::new(mode.dithering()).convert(&image);
+
+            // The gradient is not block-uniform: the 2x2 compression loses at
+            // least one glyph, which is exactly why it must not be selected.
+            assert!(
+                dithered
+                    .chars
+                    .iter()
+                    .any(|glyph| decode_char(encode_char(*glyph)) != *glyph),
+                "{mode} gradient unexpectedly survived the 2x2 compression"
+            );
+
+            // The generalized selection therefore picks the raw encoding, and
+            // the raw encoding round-trips every glyph.
+            assert_eq!(
+                best_encoding(dithered.chars.iter().copied()),
+                CharEncoding::OneByOne,
+                "{mode} did not select the raw encoding"
+            );
             for glyph in &dithered.chars {
                 assert_eq!(
-                    decode_char(encode_char(*glyph)),
+                    decode_char_1x1(encode_char_1x1(*glyph)),
                     *glyph,
-                    "{mode} glyph {glyph:016X} does not survive the charset encoding"
+                    "{mode} glyph {glyph:016X} lost by the raw encoding"
                 );
             }
         }
