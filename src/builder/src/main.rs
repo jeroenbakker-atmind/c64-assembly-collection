@@ -90,13 +90,25 @@ fn build_dev_disk_office() -> Result<(), IntroError> {
             "resources/render/001/",
             ResourceMode::MulticolorBayer2x2(palette_1),
         )
+        .resource(
+            Resource::Act2,
+            "resources/render/002/",
+            ResourceMode::BlackWhiteBayer2x2,
+        )
         .script(|resources, script| {
             let act1 = resources.get(Resource::Act1)?;
             script.load(act1);
             script.wait_loaded();
             script.palette_multicolor(palette_1);
-            script.repeat_count(64, |body| {
+            script.repeat_count(4, |body| {
                 body.play(act1);
+            });
+            let act2 = resources.get(Resource::Act2)?;
+            script.load(act2);
+            script.wait_loaded();
+            script.palette(Color::Black, Color::White);
+            script.repeat_count(64, |body| {
+                body.play(act2);
             });
 
             Ok(())
@@ -105,5 +117,5 @@ fn build_dev_disk_office() -> Result<(), IntroError> {
 }
 
 fn main() -> Result<(), IntroError> {
-    build_dev_disk()
+    build_dev_disk_office()
 }
