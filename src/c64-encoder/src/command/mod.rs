@@ -5,8 +5,10 @@ use partial_update_text_mode::PartialUpdateTextModeScreen;
 use set_border_color::SetBorderColor;
 use set_palette4::SetPalette4;
 use update_chars::UpdateCharsU16Encoded;
+use update_chars_1x1::UpdateChars1x1Encoded;
 use update_chars_1x2::UpdateChars1x2Encoded;
 use update_chars_ranged::UpdateCharsRangedU16Encoded;
+use update_chars_ranged_1x1::UpdateCharsRanged1x1Encoded;
 use update_chars_ranged_1x2::UpdateCharsRanged1x2Encoded;
 use update_screen_blocks::{BlockKind, UpdateScreenBlocks};
 use update_screen_chars_rle::UpdateScreenCharsRLE;
@@ -21,8 +23,10 @@ pub mod partial_update_text_mode;
 pub mod set_border_color;
 pub mod set_palette4;
 pub mod update_chars;
+pub mod update_chars_1x1;
 pub mod update_chars_1x2;
 pub mod update_chars_ranged;
+pub mod update_chars_ranged_1x1;
 pub mod update_chars_ranged_1x2;
 pub mod update_screen_blocks;
 pub mod update_screen_chars_rle;
@@ -35,6 +39,8 @@ pub const UPDATE_CHARS_U16: u8 = 16;
 pub const UPDATE_CHARS_RANGED_U16: u8 = 17;
 pub const UPDATE_CHARS_1X2: u8 = 18;
 pub const UPDATE_CHARS_RANGED_1X2: u8 = 19;
+pub const UPDATE_CHARS_1X1: u8 = 20;
+pub const UPDATE_CHARS_RANGED_1X1: u8 = 21;
 pub const UPDATE_TEXT_MODE_SCREEN: u8 = 32;
 pub const PARTIAL_UPDATE_TEXT_MODE_SCREEN: u8 = 33;
 pub const UPDATE_SCREEN_CHARS_RLE: u8 = 34;
@@ -60,6 +66,8 @@ pub enum Command {
     UpdateCharsRangedU16Encoded(UpdateCharsRangedU16Encoded),
     UpdateChars1x2Encoded(UpdateChars1x2Encoded),
     UpdateCharsRanged1x2Encoded(UpdateCharsRanged1x2Encoded),
+    UpdateChars1x1Encoded(UpdateChars1x1Encoded),
+    UpdateCharsRanged1x1Encoded(UpdateCharsRanged1x1Encoded),
     UpdateTextModeScreen(UpdateTextModeScreen),
     PartialUpdateTextModeScreen(PartialUpdateTextModeScreen),
     UpdateScreenCharsRLE(UpdateScreenCharsRLE),
@@ -78,6 +86,8 @@ impl Command {
             Command::UpdateCharsRangedU16Encoded(_) => UPDATE_CHARS_RANGED_U16,
             Command::UpdateChars1x2Encoded(_) => UPDATE_CHARS_1X2,
             Command::UpdateCharsRanged1x2Encoded(_) => UPDATE_CHARS_RANGED_1X2,
+            Command::UpdateChars1x1Encoded(_) => UPDATE_CHARS_1X1,
+            Command::UpdateCharsRanged1x1Encoded(_) => UPDATE_CHARS_RANGED_1X1,
             Command::UpdateTextModeScreen(_) => UPDATE_TEXT_MODE_SCREEN,
             Command::PartialUpdateTextModeScreen(_) => PARTIAL_UPDATE_TEXT_MODE_SCREEN,
             Command::UpdateScreenCharsRLE(_) => UPDATE_SCREEN_CHARS_RLE,
@@ -97,6 +107,8 @@ impl Encoder for Command {
             Command::UpdateCharsRangedU16Encoded(update_chars_ranged) => update_chars_ranged.byte_size(),
             Command::UpdateChars1x2Encoded(update_chars) => update_chars.byte_size(),
             Command::UpdateCharsRanged1x2Encoded(update_chars_ranged) => update_chars_ranged.byte_size(),
+            Command::UpdateChars1x1Encoded(update_chars) => update_chars.byte_size(),
+            Command::UpdateCharsRanged1x1Encoded(update_chars_ranged) => update_chars_ranged.byte_size(),
             Command::UpdateTextModeScreen(update_text_mode_screen) => update_text_mode_screen.byte_size(),
             Command::PartialUpdateTextModeScreen(partial_update_text_mode) => partial_update_text_mode.byte_size(),
             Command::UpdateScreenCharsRLE(update_screen_chars_rle) => update_screen_chars_rle.byte_size(),
@@ -116,6 +128,8 @@ impl Encoder for Command {
             Command::UpdateCharsRangedU16Encoded(update_chars) => update_chars.encode(encoded_data),
             Command::UpdateChars1x2Encoded(update_chars) => update_chars.encode(encoded_data),
             Command::UpdateCharsRanged1x2Encoded(update_chars) => update_chars.encode(encoded_data),
+            Command::UpdateChars1x1Encoded(update_chars) => update_chars.encode(encoded_data),
+            Command::UpdateCharsRanged1x1Encoded(update_chars) => update_chars.encode(encoded_data),
             Command::UpdateTextModeScreen(update_text_mode_screen) => update_text_mode_screen.encode(encoded_data),
             Command::PartialUpdateTextModeScreen(partial_update_text_mode) => {
                 partial_update_text_mode.encode(encoded_data)
@@ -139,6 +153,8 @@ pub fn all_decoder_modules() -> Vec<(u8, Module)> {
         (UPDATE_CHARS_RANGED_U16, UpdateCharsRangedU16Encoded::module()),
         (UPDATE_CHARS_1X2, UpdateChars1x2Encoded::module()),
         (UPDATE_CHARS_RANGED_1X2, UpdateCharsRanged1x2Encoded::module()),
+        (UPDATE_CHARS_1X1, UpdateChars1x1Encoded::module()),
+        (UPDATE_CHARS_RANGED_1X1, UpdateCharsRanged1x1Encoded::module()),
         (UPDATE_TEXT_MODE_SCREEN, UpdateTextModeScreen::module()),
         (PARTIAL_UPDATE_TEXT_MODE_SCREEN, PartialUpdateTextModeScreen::module()),
         (UPDATE_SCREEN_CHARS_RLE, UpdateScreenCharsRLE::module()),

@@ -49,3 +49,20 @@ impl Encoder for u8 {
         &mut encoded_data[size_of::<u8>()..]
     }
 }
+
+impl Encoder for u64 {
+    fn byte_size(&self) -> usize {
+        size_of::<u64>()
+    }
+
+    // NOTE: unlike the integer encodings above this stores big-endian (HIGH, ...,
+    // LOW). A glyph's top character row is its most significant byte, and the
+    // charset decoder copies the bytes sequentially into the eight character
+    // rows, so the raster must travel top row first.
+    fn encode<'a>(&self, encoded_data: &'a mut [u8]) -> &'a mut [u8] {
+        for (index, byte) in encoded_data.iter_mut().take(size_of::<u64>()).enumerate() {
+            *byte = ((*self >> (56 - index * 8)) & 0xFF) as u8;
+        }
+        &mut encoded_data[size_of::<u64>()..]
+    }
+}

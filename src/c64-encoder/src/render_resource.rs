@@ -9,6 +9,7 @@ use crate::{
     charmap::encoding::CharEncoding,
     command::{
         update_chars::{UpdateChar, UpdateCharsU16Encoded},
+        update_chars_1x1::{UpdateChar1x1, UpdateChars1x1Encoded},
         update_chars_1x2::{UpdateChar1x2, UpdateChars1x2Encoded},
         update_text_mode_screen::UpdateTextModeScreen,
         Command,
@@ -1033,6 +1034,15 @@ fn build_frames_static_with_dynamic_charset(
                         chars: char_updates
                             .iter()
                             .map(|update| UpdateChar1x2 {
+                                char: update.char,
+                                data: update.data,
+                            })
+                            .collect(),
+                    }),
+                    CharEncoding::OneByOne => Command::UpdateChars1x1Encoded(UpdateChars1x1Encoded {
+                        chars: char_updates
+                            .iter()
+                            .map(|update| UpdateChar1x1 {
                                 char: update.char,
                                 data: update.data,
                             })

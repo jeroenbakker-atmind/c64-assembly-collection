@@ -1,8 +1,8 @@
 use super::{
     Bank, BankBuilder, BlockScratchBuilder, CommandsLeft, Condition, ConditionBuilder, CurrentPTR, CurrentPtrMacros,
-    Decode1x2Char, DecodeU16Char, FramesLeft, Irq, Loader, LoaderBackend, LoaderBuilder, LoaderRegularBuilder, Refresh,
-    RefreshBuilder, RefreshWaitN, RegularLoaderBackend, Resource, ResourceBuilder, ScreenCharPTR,
-    UpdateScreenBlocksDecoder,
+    Decode1x1Char, Decode1x2Char, DecodeU16Char, FramesLeft, Irq, Loader, LoaderBackend, LoaderBuilder,
+    LoaderRegularBuilder, Refresh, RefreshBuilder, RefreshWaitN, RegularLoaderBackend, Resource, ResourceBuilder,
+    ScreenCharPTR, UpdateScreenBlocksDecoder,
 };
 use crate::command::{all_decoder_modules, DecoderModule};
 use c64_assembler::{
@@ -122,6 +122,7 @@ fn install_engine<'a, B: LoaderBackend>(
         .module(RefreshWaitN::module())
         .module(DecodeU16Char::module())
         .module(Decode1x2Char::module())
+        .module(Decode1x1Char::module())
         .module(UpdateScreenBlocksDecoder::module());
     for (_, module) in all_decoder_modules() {
         builder.module(module);

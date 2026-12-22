@@ -14,8 +14,10 @@ use crate::{
         set_border_color::SetBorderColor,
         set_palette4::SetPalette4,
         update_chars::{UpdateChar, UpdateCharsU16Encoded},
+        update_chars_1x1::{UpdateChar1x1, UpdateChars1x1Encoded},
         update_chars_1x2::{UpdateChar1x2, UpdateChars1x2Encoded},
         update_chars_ranged::{UpdateCharRanged, UpdateCharsRangedU16Encoded},
+        update_chars_ranged_1x1::{UpdateCharRanged1x1, UpdateCharsRanged1x1Encoded},
         update_chars_ranged_1x2::{UpdateCharRanged1x2, UpdateCharsRanged1x2Encoded},
         update_screen_blocks::{BlockKind, UpdateScreenBlocks, SCREEN_CHARS, SCREEN_HEIGHT, SCREEN_WIDTH},
         update_screen_chars_rle::UpdateScreenCharsRLE,
@@ -329,6 +331,13 @@ fn full_charset_update(to_charset: &[u64], encoding: CharEncoding) -> Vec<Comman
                         .map(|char| UpdateCharRanged1x2 { data: *char })
                         .collect::<Vec<UpdateCharRanged1x2>>(),
                 }),
+                CharEncoding::OneByOne => Command::UpdateCharsRanged1x1Encoded(UpdateCharsRanged1x1Encoded {
+                    offset,
+                    chars: chunk
+                        .iter()
+                        .map(|char| UpdateCharRanged1x1 { data: *char })
+                        .collect::<Vec<UpdateCharRanged1x1>>(),
+                }),
             }
         })
         .collect()
@@ -354,6 +363,7 @@ struct CharsetDeltaTrace {
 /// With command opcode and header bytes included:
 /// - 2x2 (U16): indexed `2 + 3 * glyphs`, ranged `3 + 2 * slot_count`
 /// - 1x2 (four row bytes): indexed `2 + 5 * glyphs`, ranged `3 + 4 * slot_count`
+/// - 1x1 (raw glyph): indexed `2 + 9 * glyphs`, ranged `3 + 8 * slot_count`
 ///
 /// A ranged command may also overwrite unchanged slots with their current
 /// values. That is safe and lets it bridge small gaps between changed slots.
@@ -374,10 +384,12 @@ fn choose_best_charset_delta(
     let indexed_entry_size = match encoding {
         CharEncoding::TwoByTwo => 3,
         CharEncoding::OneByTwo => 5,
+        CharEncoding::OneByOne => 9,
     };
     let ranged_entry_size = match encoding {
         CharEncoding::TwoByTwo => 2,
         CharEncoding::OneByTwo => 4,
+        CharEncoding::OneByOne => 8,
     };
 
     let changed = to_charset
@@ -503,6 +515,13 @@ fn choose_best_charset_delta(
                             .map(|data| UpdateCharRanged1x2 { data: *data })
                             .collect(),
                     }),
+                    CharEncoding::OneByOne => Command::UpdateCharsRanged1x1Encoded(UpdateCharsRanged1x1Encoded {
+                        offset: start_slot as u8,
+                        chars: to_charset[start_slot..=end_slot]
+                            .iter()
+                            .map(|data| UpdateCharRanged1x1 { data: *data })
+                            .collect(),
+                    }),
                 };
                 ranged_commands.push(command);
             }
@@ -525,6 +544,15 @@ fn choose_best_charset_delta(
                 chars: chunk
                     .iter()
                     .map(|(char, data)| UpdateChar1x2 {
+                        char: *char,
+                        data: *data,
+                    })
+                    .collect(),
+            }),
+            CharEncoding::OneByOne => Command::UpdateChars1x1Encoded(UpdateChars1x1Encoded {
+                chars: chunk
+                    .iter()
+                    .map(|(char, data)| UpdateChar1x1 {
                         char: *char,
                         data: *data,
                     })
@@ -561,10 +589,12 @@ pub(crate) fn charset_delta_cost_for_changed_slots_with_encoding(
     let indexed_entry_size = match encoding {
         CharEncoding::TwoByTwo => 3,
         CharEncoding::OneByTwo => 5,
+        CharEncoding::OneByOne => 9,
     };
     let ranged_entry_size = match encoding {
         CharEncoding::TwoByTwo => 2,
         CharEncoding::OneByTwo => 4,
+        CharEncoding::OneByOne => 8,
     };
 
     const INF: isize = isize::MAX / 4;
