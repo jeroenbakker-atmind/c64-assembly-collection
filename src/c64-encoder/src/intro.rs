@@ -5,7 +5,6 @@
 //! application assembly, validation, timing reports, and disk mastering order.
 
 use std::{
-    borrow::Borrow,
     collections::{BTreeMap, BTreeSet},
     error, fmt, fs, io,
     path::{Path, PathBuf},
@@ -56,7 +55,6 @@ pub enum IntroError {
     Emit(EmitError),
     Assembler(AssemblerError),
     Io(io::Error),
-    UnknownResource(String),
     InvalidScript(String),
     RenderResource(RenderResourceError),
     ProgramTooLarge { end: u16, limit: u16 },
@@ -69,7 +67,6 @@ impl fmt::Display for IntroError {
             IntroError::Emit(error) => write!(f, "{error}"),
             IntroError::Assembler(error) => write!(f, "assembler error: {error:?}"),
             IntroError::Io(error) => write!(f, "disk error: {error}"),
-            IntroError::UnknownResource(name) => write!(f, "unknown resource {name}"),
             IntroError::InvalidScript(message) => write!(f, "invalid intro script: {message}"),
             IntroError::RenderResource(error) => write!(f, "{error}"),
             IntroError::ProgramTooLarge { end, limit } => {
@@ -121,50 +118,18 @@ impl From<RenderResourceError> for IntroError {
     }
 }
 
-mod private {
-    pub trait Sealed {}
-}
-
-/// Opaque handle accepted by [`IntroScript::load`].
-pub trait Handle: private::Sealed {
-    #[doc(hidden)]
-    fn resource_id(&self) -> ResourceId;
-}
-
 /// One registered frame resource. It may use several consecutive 4 KiB slots,
 /// but it is still one load and one entry in the runtime resource table.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct FrameResource {
+struct FrameResource {
     id: ResourceId,
     frames: u16,
 }
 
-impl FrameResource {
-    pub fn frames(&self) -> u16 {
-        self.frames
-    }
-}
-
-impl private::Sealed for FrameResource {}
-
-impl Handle for FrameResource {
-    fn resource_id(&self) -> ResourceId {
-        self.id
-    }
-}
-
 /// A non-frame resource such as music or a lookup table.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Blob {
+struct Blob {
     id: ResourceId,
-}
-
-impl private::Sealed for Blob {}
-
-impl Handle for Blob {
-    fn resource_id(&self) -> ResourceId {
-        self.id
-    }
 }
 
 /// Key used to identify a resource registered with an intro.
@@ -177,9 +142,9 @@ pub trait ResourceKey: Clone + Ord + fmt::Display {}
 
 impl<T: Clone + Ord + fmt::Display> ResourceKey for T {}
 
-/// Key-to-handle lookups available inside an intro script.
+/// Key-to-resource table shared by every level of an intro script.
 #[derive(Debug, Clone)]
-pub struct IntroResources<K> {
+struct IntroResources<K> {
     frame_resources: BTreeMap<K, FrameResource>,
     blobs: BTreeMap<K, Blob>,
 }
@@ -193,39 +158,21 @@ impl<K> Default for IntroResources<K> {
     }
 }
 
-impl<K: ResourceKey> IntroResources<K> {
-    /// Look up one registered frame resource by its registration key.
-    pub fn get(&self, key: impl Borrow<K>) -> Result<FrameResource, IntroError> {
-        let key = key.borrow();
-        self.frame_resources
-            .get(key)
-            .copied()
-            .ok_or_else(|| IntroError::UnknownResource(key.to_string()))
-    }
-
-    /// Look up one registered blob by its registration key.
-    pub fn blob(&self, key: impl Borrow<K>) -> Result<Blob, IntroError> {
-        let key = key.borrow();
-        self.blobs
-            .get(key)
-            .copied()
-            .ok_or_else(|| IntroError::UnknownResource(key.to_string()))
-    }
-}
-
 /// Build-time script AST. It lowers to `SequenceStep` and then to ordinary
 /// 6502 assembly; there is no runtime script interpreter.
 #[derive(Debug, Clone)]
-pub struct IntroScript {
+pub struct IntroScript<K> {
     sequence: Sequence,
+    resources: IntroResources<K>,
     error: Option<String>,
     nested: bool,
 }
 
-impl IntroScript {
-    fn raw(name: impl Into<String>, nested: bool) -> Self {
+impl<K: ResourceKey> IntroScript<K> {
+    fn raw(name: impl Into<String>, nested: bool, resources: IntroResources<K>) -> Self {
         Self {
             sequence: Sequence::new(name),
+            resources,
             error: None,
             nested,
         }
@@ -237,7 +184,12 @@ impl IntroScript {
         }
     }
 
-    fn propagate_body_error(&mut self, body: &IntroScript) {
+    fn fail_unknown(&mut self, key: K) -> &mut Self {
+        self.fail(format!("unknown resource {key}"));
+        self
+    }
+
+    fn propagate_body_error(&mut self, body: &IntroScript<K>) {
         if self.error.is_none() {
             self.error = body.error.clone();
         }
@@ -289,12 +241,23 @@ impl IntroScript {
         self
     }
 
-    pub fn load<H: Handle>(&mut self, resource: H) -> &mut Self {
+    /// Load one registered resource, frame or blob, by its registration key.
+    pub fn load(&mut self, key: K) -> &mut Self {
         if self.nested {
             self.fail("load is only allowed at the top level of a script");
             return self;
         }
-        self.sequence = self.sequence.clone().load(resource.resource_id());
+        let resource = self
+            .resources
+            .frame_resources
+            .get(&key)
+            .map(|frame| frame.id)
+            .or_else(|| self.resources.blobs.get(&key).map(|blob| blob.id));
+        if let Some(id) = resource {
+            self.sequence = self.sequence.clone().load(id);
+        } else {
+            self.fail_unknown(key);
+        }
         self
     }
 
@@ -308,37 +271,48 @@ impl IntroScript {
     }
 
     /// Play the whole registered resource.
-    pub fn play(&mut self, resource: FrameResource) -> &mut Self {
-        self.play_range(resource, 0, resource.frames)
+    pub fn play(&mut self, key: K) -> &mut Self {
+        match self.resources.frame_resources.get(&key) {
+            Some(frame) => self.play_frame(*frame, 0, frame.frames),
+            None => self.fail_unknown(key),
+        }
     }
 
-    pub fn play_range(&mut self, resource: FrameResource, offset: u16, count: u16) -> &mut Self {
+    /// Play part of one registered resource, by its registration key.
+    pub fn play_range(&mut self, key: K, offset: u16, count: u16) -> &mut Self {
+        match self.resources.frame_resources.get(&key) {
+            Some(frame) => self.play_frame(*frame, offset, count),
+            None => self.fail_unknown(key),
+        }
+    }
+
+    fn play_frame(&mut self, frame: FrameResource, offset: u16, count: u16) -> &mut Self {
         if count == 0 {
             self.fail("play count must be non-zero");
             return self;
         }
-        if offset.checked_add(count).is_none_or(|end| end > resource.frames) {
+        if offset.checked_add(count).is_none_or(|end| end > frame.frames) {
             self.fail(format!(
                 "play range {}..{} exceeds resource frame count {}",
                 offset,
                 offset.saturating_add(count),
-                resource.frames
+                frame.frames
             ));
             return self;
         }
-        self.sequence = self.sequence.clone().play(resource.id, offset, count);
+        self.sequence = self.sequence.clone().play(frame.id, offset, count);
         self
     }
 
     pub fn repeat_count<F>(&mut self, count: u16, body: F) -> &mut Self
     where
-        F: FnOnce(&mut IntroScript),
+        F: FnOnce(&mut IntroScript<K>),
     {
         if self.nested {
             self.fail("repeats must not be nested");
             return self;
         }
-        let mut body_script = IntroScript::raw("_repeat_body", true);
+        let mut body_script = IntroScript::raw("_repeat_body", true, self.resources.clone());
         body(&mut body_script);
         self.propagate_body_error(&body_script);
         self.sequence.steps.push(SequenceStep::RepeatCount {
@@ -353,13 +327,13 @@ impl IntroScript {
     /// before the condition is tested, and the loop owns the load result check.
     pub fn repeat_until<F>(&mut self, condition: Condition, body: F) -> &mut Self
     where
-        F: FnOnce(&mut IntroScript),
+        F: FnOnce(&mut IntroScript<K>),
     {
         if self.nested {
             self.fail("repeats must not be nested");
             return self;
         }
-        let mut body_script = IntroScript::raw("_until_body", true);
+        let mut body_script = IntroScript::raw("_until_body", true, self.resources.clone());
         body(&mut body_script);
         self.propagate_body_error(&body_script);
         self.sequence.steps.push(SequenceStep::RepeatUntil {
@@ -526,7 +500,7 @@ impl<K: ResourceKey> IntroBuilder<K> {
 
     pub fn script<F>(self, script: F) -> Result<IntroBuild, IntroError>
     where
-        F: FnOnce(&IntroResources<K>, &mut IntroScript) -> Result<(), IntroError>,
+        F: FnOnce(&mut IntroScript<K>) -> Result<(), IntroError>,
     {
         let Self {
             entry_label,
@@ -625,10 +599,11 @@ impl<K: ResourceKey> IntroBuilder<K> {
         }
         let mut script_builder = IntroScript {
             sequence: base_sequence,
+            resources,
             error: None,
             nested: false,
         };
-        script(&resources, &mut script_builder)?;
+        script(&mut script_builder)?;
         if let Some(message) = script_builder.error {
             return Err(IntroError::InvalidScript(message));
         }
@@ -972,16 +947,14 @@ mod tests {
         builder
             .resource_encoded("act1", act1)
             .resource_encoded("act2", act2)
-            .script(|resources, script| {
-                let act1 = resources.get("act1")?;
-                let act2 = resources.get("act2")?;
-                script.load(act1);
+            .script(|script| {
+                script.load("act1");
                 script.wait_loaded();
-                script.load(act2);
+                script.load("act2");
                 script.repeat_until(Condition::LoadComplete, |body| {
-                    body.play(act1);
+                    body.play("act1");
                 });
-                script.play(act2);
+                script.play("act2");
                 Ok(())
             })
     }
@@ -996,18 +969,15 @@ mod tests {
         builder
             .resource_encoded("act1", act1)
             .resource_encoded("act2", act2)
-            .script(|resources, script| {
-                let act1 = resources.get("act1")?;
-                let act2 = resources.get("act2")?;
-
-                script.load(act1);
+            .script(|script| {
+                script.load("act1");
                 script.wait_loaded();
 
-                script.load(act2);
+                script.load("act2");
                 script.repeat_until(Condition::LoadComplete, |body| {
-                    body.play(act1);
+                    body.play("act1");
                 });
-                script.play(act2);
+                script.play("act2");
                 Ok(())
             })
             .unwrap()
@@ -1035,11 +1005,10 @@ mod tests {
     fn one_frame_resource_can_occupy_consecutive_slots() {
         let build = Intro::new("intro_main")
             .frames("big", 1, 1, 200, vec![0xAA; 9000])
-            .script(|resources, script| {
-                let big = resources.get("big")?;
-                script.load(big);
+            .script(|script| {
+                script.load("big");
                 script.wait_loaded();
-                script.play(big);
+                script.play("big");
                 Ok(())
             })
             .unwrap();
@@ -1121,18 +1090,16 @@ mod tests {
         let build = Intro::new("intro_main")
             .resource_encoded("act1", &demo_with_frames(2))
             .resource_encoded("act2", &demo_with_frames(1))
-            .script(|resources, script| {
-                let act1 = resources.get("act1")?;
-                let act2 = resources.get("act2")?;
-                script.load(act1);
+            .script(|script| {
+                script.load("act1");
                 script.wait_loaded();
-                script.load(act2);
+                script.load("act2");
                 script.repeat_until(Condition::LoadComplete, |body| {
-                    body.play(act1);
+                    body.play("act1");
                 });
                 script.palette(Color::Black, Color::White);
-                script.play(act1);
-                script.play(act2);
+                script.play("act1");
+                script.play("act2");
                 Ok(())
             })
             .unwrap();
@@ -1179,12 +1146,11 @@ mod tests {
         };
         let build = Intro::new("intro_main")
             .resource_encoded("act1", &demo_with_frames(1))
-            .script(|resources, script| {
-                let act1 = resources.get("act1")?;
-                script.load(act1);
+            .script(|script| {
+                script.load("act1");
                 script.wait_loaded();
                 script.palette_multicolor(palette);
-                script.play(act1);
+                script.play("act1");
                 Ok(())
             })
             .unwrap();
@@ -1203,8 +1169,8 @@ mod tests {
         let grey_foreground = Palette4 {
             colors: [Color::Black, Color::DarkGrey, Color::LightGrey, Color::Grey],
         };
-        let error = Intro::new("intro_main")
-            .script(|_: &IntroResources<&'static str>, script| {
+        let error = Intro::new::<&str>("intro_main")
+            .script(|script| {
                 script.palette_multicolor(grey_foreground);
                 Ok(())
             })
@@ -1247,9 +1213,8 @@ mod tests {
         let build = Intro::new("intro_main")
             .planner_config(config)
             .blob("data", vec![0; 3000])
-            .script(|resources, script| {
-                let data = resources.blob("data")?;
-                script.load(data);
+            .script(|script| {
+                script.load("data");
                 script.wait_loaded();
                 Ok(())
             })
@@ -1267,13 +1232,12 @@ mod tests {
     fn script_can_place_its_own_loop_around_frame_playback() {
         let build = Intro::new("intro_main")
             .resource_encoded("act1", &demo_with_frames(2))
-            .script(|resources, script| {
-                let act1 = resources.get("act1")?;
-                script.load(act1);
+            .script(|script| {
+                script.load("act1");
                 script.wait_loaded();
-                script.play(act1);
+                script.play("act1");
                 script.repeat_count(3, |body| {
-                    body.play(act1);
+                    body.play("act1");
                 });
                 Ok(())
             })
@@ -1291,10 +1255,9 @@ mod tests {
 
         let nested_load = Intro::new("intro_main")
             .resource_encoded("act1", &demo)
-            .script(|resources, script| {
-                let act1 = resources.get("act1")?;
+            .script(|script| {
                 script.repeat_count(2, |body| {
-                    body.load(act1);
+                    body.load("act1");
                 });
                 Ok(())
             })
@@ -1303,9 +1266,8 @@ mod tests {
 
         let nested_wait = Intro::new("intro_main")
             .resource_encoded("act1", &demo)
-            .script(|resources, script| {
-                let act1 = resources.get("act1")?;
-                script.load(act1);
+            .script(|script| {
+                script.load("act1");
                 script.repeat_count(2, |body| {
                     body.wait_loaded();
                 });
@@ -1316,11 +1278,10 @@ mod tests {
 
         let nested_repeat = Intro::new("intro_main")
             .resource_encoded("act1", &demo)
-            .script(|resources, script| {
-                let act1 = resources.get("act1")?;
+            .script(|script| {
                 script.repeat_count(2, |body| {
                     body.repeat_until(Condition::LoadComplete, |inner| {
-                        inner.play(act1);
+                        inner.play("act1");
                     });
                 });
                 Ok(())
@@ -1330,10 +1291,9 @@ mod tests {
 
         let nested_palette = Intro::new("intro_main")
             .resource_encoded("act1", &demo)
-            .script(|resources, script| {
-                let act1 = resources.get("act1")?;
+            .script(|script| {
                 script.repeat_count(2, |body| {
-                    body.play(act1);
+                    body.play("act1");
                     body.palette(Color::Black, Color::White);
                 });
                 Ok(())
@@ -1343,10 +1303,9 @@ mod tests {
 
         let nested_multicolor = Intro::new("intro_main")
             .resource_encoded("act1", &demo)
-            .script(|resources, script| {
-                let act1 = resources.get("act1")?;
+            .script(|script| {
                 script.repeat_count(2, |body| {
-                    body.play(act1);
+                    body.play("act1");
                     body.palette_multicolor(Palette4 {
                         colors: [Color::Black, Color::DarkGrey, Color::LightGrey, Color::White],
                     });
@@ -1363,22 +1322,22 @@ mod tests {
 
         let error = Intro::new("intro_main")
             .resource_encoded("act1", &demo)
-            .script(|resources, _| {
-                resources.get("missing")?;
+            .script(|script| {
+                script.load("missing");
                 Ok(())
             })
             .unwrap_err();
-        assert!(matches!(error, IntroError::UnknownResource(_)));
+        assert!(matches!(error, IntroError::InvalidScript(_)));
 
         let error = Intro::new("intro_main")
             .resource_encoded("act1", &demo)
             .frames("act1", 9, 1, 1, vec![1])
-            .script(|_, _| Ok(()))
+            .script(|_| Ok(()))
             .unwrap_err();
         assert!(matches!(error, IntroError::Plan(PlanError::DuplicateName(_))));
 
         let error = Intro::new::<&str>("intro_main")
-            .script(|_, script| {
+            .script(|script| {
                 script.wait_loaded();
                 Ok(())
             })
@@ -1387,16 +1346,15 @@ mod tests {
 
         let error = Intro::new("intro_main")
             .blob("music", vec![0; 16])
-            .script(|resources, script| {
-                let music = resources.blob("music")?;
-                script.load(music);
+            .script(|script| {
+                script.load("music");
                 Ok(())
             })
             .unwrap_err();
         assert!(matches!(error, IntroError::Emit(EmitError::Validation(_))));
 
         let error = Intro::new::<&str>("intro_main")
-            .script(|_, script| {
+            .script(|script| {
                 for _ in 0..2000 {
                     script.wait_refreshes(1);
                 }
@@ -1429,28 +1387,23 @@ mod tests {
         let error = Intro::new("intro_main")
             .resource_encoded(ResourceKey::Act1, &demo)
             .blob(ResourceKey::Music, vec![0; 16])
-            .script(|resources, script| {
-                let act1 = resources.get(ResourceKey::Act1)?;
-                let music = resources.blob(ResourceKey::Music)?;
-                script.load(act1);
+            .script(|script| {
+                script.load(ResourceKey::Act1);
                 script.wait_loaded();
-                script.play(act1);
-                let _ = music;
-                resources.get(ResourceKey::Missing)?;
+                script.play(ResourceKey::Act1);
+                script.load(ResourceKey::Missing);
                 Ok(())
             })
             .unwrap_err();
-        assert_eq!(error.to_string(), "unknown resource missing");
+        assert_eq!(error.to_string(), "invalid intro script: unknown resource missing");
 
         let build = Intro::new("intro_main")
             .resource_encoded(ResourceKey::Act1, &demo)
             .blob(ResourceKey::Music, vec![0; 16])
-            .script(|resources, script| {
-                let act1 = resources.get(&ResourceKey::Act1)?;
-                let _music = resources.blob(ResourceKey::Music)?;
-                script.load(act1);
+            .script(|script| {
+                script.load(ResourceKey::Act1);
                 script.wait_loaded();
-                script.play(act1);
+                script.play(ResourceKey::Act1);
                 Ok(())
             })
             .unwrap();
@@ -1508,7 +1461,7 @@ mod tests {
     #[test]
     fn disk_write_errors_are_reported_not_panics() {
         let error = Intro::new::<&str>("intro_main")
-            .script(|_, _| Ok(()))
+            .script(|_| Ok(()))
             .unwrap()
             .write_disk(&std::env::temp_dir(), "development", b"FY", "intro")
             .unwrap_err();
@@ -1571,7 +1524,7 @@ mod tests {
         let _ = fs::remove_dir_all(&missing);
         let error = Intro::new("intro_main")
             .resource("act1", &missing, ResourceMode::BlackWhite)
-            .script(|_, _| {
+            .script(|_| {
                 ran.set(true);
                 Ok(())
             })
@@ -1583,28 +1536,22 @@ mod tests {
 
     #[test]
     fn resource_paths_supply_frame_counts_before_encoding() {
+        // The frame files are empty, so encoding them would fail; the script
+        // validating a play range against the path's frame count instead
+        // proves the count is known before encoding runs.
         let path = temp_frame_dir("counts", &["0001.png", "0002.png"]);
-        let mut observed_frames = None;
         let error = Intro::new("intro_main")
             .resource("act1", &path, ResourceMode::BlackWhite)
-            .script(|resources, _| {
-                observed_frames = Some(resources.get("act1")?.frames());
-                Err(IntroError::InvalidScript("stop before encoding".to_string()))
-            })
-            .unwrap_err();
-
-        assert!(matches!(error, IntroError::InvalidScript(_)));
-        assert_eq!(observed_frames, Some(2));
-
-        let error = Intro::new("intro_main")
-            .resource("act1", &path, ResourceMode::BlackWhite)
-            .script(|resources, script| {
-                let act1 = resources.get("act1")?;
-                script.play_range(act1, 0, 3);
+            .script(|script| {
+                script.play_range("act1", 0, 3);
                 Ok(())
             })
             .unwrap_err();
-        assert!(matches!(error, IntroError::InvalidScript(_)));
+
+        assert_eq!(
+            error.to_string(),
+            "invalid intro script: play range 0..3 exceeds resource frame count 2"
+        );
 
         fs::remove_dir_all(path).unwrap();
     }
@@ -1696,13 +1643,12 @@ mod tests {
             .drive_ready_refreshes(20)
             .allow_absolute_entry(true)
             .resource("act1", &resource_path, ResourceMode::MulticolorBayer2x2(palette))
-            .script(|resources, script| {
-                let act1 = resources.get("act1")?;
-                script.load(act1);
+            .script(|script| {
+                script.load("act1");
                 script.wait_loaded();
                 script.palette_multicolor(palette);
                 script.repeat_count(2, |body| {
-                    body.play(act1);
+                    body.play("act1");
                 });
                 Ok(())
             })

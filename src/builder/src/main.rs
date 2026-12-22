@@ -46,31 +46,26 @@ fn build_dev_disk() -> Result<(), IntroError> {
             "resources/render/002/",
             ResourceMode::MulticolorBayer4x4(palette_1),
         )
-        .script(|resources, script| {
-            let loading_animation = resources.get(Resource::Loading)?;
-            let act1 = resources.get(Resource::Act1)?;
-            let act2 = resources.get(Resource::Act2)?;
-            let act3 = resources.get(Resource::Act3)?;
-
+        .script(|script| {
             // Loading and Act 1 are black and white single-colour text.
             script.palette(Color::Black, Color::White);
 
-            script.load(loading_animation);
+            script.load(Resource::Loading);
             script.wait_loaded();
-            script.load(act1);
+            script.load(Resource::Act1);
             script.repeat_until(Condition::LoadComplete, |body| {
-                body.play(loading_animation);
+                body.play(Resource::Loading);
             });
             script.palette_multicolor(palette_1);
-            script.load(act2);
+            script.load(Resource::Act2);
             script.repeat_until(Condition::LoadComplete, |body| {
-                body.play(act1);
+                body.play(Resource::Act1);
             });
-            script.load(act3);
+            script.load(Resource::Act3);
             script.repeat_until(Condition::LoadComplete, |body| {
-                body.play(act2);
+                body.play(Resource::Act2);
             });
-            script.play(act3);
+            script.play(Resource::Act3);
             Ok(())
         })?
         .write_disk(Path::new("development.D64"), "development", b"FYR", "intro")
@@ -95,20 +90,18 @@ fn build_dev_disk_office() -> Result<(), IntroError> {
             "resources/render/002/",
             ResourceMode::BlackWhiteBayer2x2,
         )
-        .script(|resources, script| {
-            let act1 = resources.get(Resource::Act1)?;
-            script.load(act1);
+        .script(|script| {
+            script.load(Resource::Act1);
             script.wait_loaded();
             script.palette_multicolor(palette_1);
             script.repeat_count(4, |body| {
-                body.play(act1);
+                body.play(Resource::Act1);
             });
-            let act2 = resources.get(Resource::Act2)?;
-            script.load(act2);
+            script.load(Resource::Act2);
             script.wait_loaded();
             script.palette(Color::Black, Color::White);
             script.repeat_count(64, |body| {
-                body.play(act2);
+                body.play(Resource::Act2);
             });
 
             Ok(())
