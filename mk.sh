@@ -38,6 +38,9 @@ cd ..
 
 cargo run --release --bin builder
 
+# Replace a running emulator instance so the new build starts clean.
+pkill -x x64sc || true
+
 ${X64_BIN} \
     -8 "${DISK_IMAGE_PATH}" \
     -sounddev dummy \
