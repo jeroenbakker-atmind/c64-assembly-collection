@@ -203,9 +203,6 @@ mod tests {
         assert!(fits_1x2(one_by_two_only) && !fits_2x2(one_by_two_only));
         assert_eq!(best_encoding([u64::MAX, one_by_two_only]), CharEncoding::OneByTwo);
         // A glyph with distinct rows rules out both compressions.
-        assert_eq!(
-            best_encoding([0x11AA_22BB_33CC_44DD_u64]),
-            CharEncoding::OneByOne
-        );
+        assert_eq!(best_encoding([0x11AA_22BB_33CC_44DD_u64]), CharEncoding::OneByOne);
     }
 }
