@@ -26,15 +26,19 @@ use cbm::{
 
 use crate::{
     build_report::render_build_report,
+    builder::frame::FrameBuilder,
     command::modules::EngineBuilder,
-    render_resource::{encode_render_resource, PlaybackRange, RenderResource, RenderResourceError, ResourceUsage},
+    evaluator::{evaluate_records, state::FrameState},
+    render_resource::{
+        encode_render_resource_with_predecessors, ExternalTransition, PlaybackRange, PlaybackTransition,
+        RenderResource, RenderResourceError, ResourceUsage,
+    },
     sequence::{
         EmitError, MasterPlanner, MasterPlannerConfig, PlanError, ResourceId, ResourcePlan, ResourceReport, Sequence,
         SequenceEmitter, SequenceStep,
     },
 };
 
-#[cfg(test)]
 use crate::builder::frames::EncodedFrames;
 
 pub use crate::render_resource::ResourceMode;
@@ -608,36 +612,63 @@ impl<K: ResourceKey> IntroBuilder<K> {
             return Err(IntroError::InvalidScript(message));
         }
 
-        let usages = collect_resource_usages(&script_builder.sequence, prepared_frame_resources.len());
-        let mut encoded_frame_resources = Vec::with_capacity(prepared_frame_resources.len());
-        for (frame_resource, usage) in prepared_frame_resources.into_iter().zip(usages) {
-            let PreparedFrameResource {
-                key: _,
-                name,
-                frame_count,
-                source,
-            } = frame_resource;
-            let frames = match source {
-                PreparedFrameResourceSource::Render {
-                    resource: render_resource,
-                    mode,
-                } => {
-                    let encoded = encode_render_resource(&render_resource, mode, &usage)?;
-                    if encoded.frames.frames.len() != frame_count as usize {
-                        return Err(PlanError::InvalidResource(format!(
-                            "{}: encoder produced {} frames, expected {}",
-                            name,
-                            encoded.frames.frames.len(),
-                            frame_count
-                        ))
-                        .into());
-                    }
-                    encoded.frames
+        let (usages, external_edges) =
+            collect_resource_usages(&script_builder.sequence, prepared_frame_resources.len());
+        let mut encoded_frames = vec![None::<EncodedFrames>; prepared_frame_resources.len()];
+        let mut encoded_states = vec![None::<Vec<FrameState>>; prepared_frame_resources.len()];
+        for index in resource_encoding_order(prepared_frame_resources.len(), &external_edges) {
+            let frame_resource = &prepared_frame_resources[index];
+            let mut external_transitions = Vec::new();
+            for edge in external_edges.iter().filter(|edge| edge.target as usize == index) {
+                let source_index = edge.source as usize;
+                if source_index == index {
+                    continue;
+                }
+                let Some(source_states) = encoded_states.get(source_index).and_then(Option::as_ref) else {
+                    continue;
+                };
+                let Some(state) = source_states.get(edge.source_frame as usize) else {
+                    continue;
+                };
+                external_transitions.push(ExternalTransition {
+                    target_offset: edge.target_offset,
+                    from: state.clone(),
+                });
+            }
+            let frames = match &frame_resource.source {
+                PreparedFrameResourceSource::Render { resource, mode } => {
+                    encode_render_resource_with_predecessors(resource, *mode, &usages[index], &external_transitions)?
+                        .frames
                 }
                 #[cfg(test)]
-                PreparedFrameResourceSource::Encoded(frames) => frames,
+                PreparedFrameResourceSource::Encoded(frames) => frames.clone(),
             };
-            encoded_frame_resources.push((name, frames));
+            if frames.frames.len() != frame_resource.frame_count as usize {
+                return Err(PlanError::InvalidResource(format!(
+                    "{}: encoder produced {} frames, expected {}",
+                    frame_resource.name,
+                    frames.frames.len(),
+                    frame_resource.frame_count
+                ))
+                .into());
+            }
+            let records = frames
+                .frames
+                .iter()
+                .map(FrameBuilder::frame_record_bytes)
+                .collect::<Vec<_>>();
+            let states = evaluate_records(&records)
+                .map(|states| states.iter().map(FrameState::from_state).collect::<Vec<_>>())
+                .unwrap_or_default();
+            encoded_states[index] = Some(states);
+            encoded_frames[index] = Some(frames);
+        }
+        let mut encoded_frame_resources = Vec::with_capacity(prepared_frame_resources.len());
+        for (frame_resource, frames) in prepared_frame_resources.into_iter().zip(encoded_frames) {
+            encoded_frame_resources.push((
+                frame_resource.name,
+                frames.expect("every prepared frame resource must be encoded"),
+            ));
         }
 
         for (act, (name, frames)) in encoded_frame_resources.iter().enumerate() {
@@ -773,10 +804,174 @@ fn validate_resource_names<K>(
     Ok(())
 }
 
-fn collect_resource_usages(sequence: &Sequence, resource_count: usize) -> Vec<ResourceUsage> {
+/// One script-observed transition whose predecessor belongs to a different
+/// frame resource. Such transitions cannot be constrained locally, but the
+/// target resource can preserve the predecessor's visible charset slots so the
+/// planner can emit an aligned bridge instead of an absolute rebuild.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+struct ExternalTransitionEdge {
+    source: ResourceId,
+    source_frame: u16,
+    target: ResourceId,
+    target_offset: u16,
+}
+
+fn resource_encoding_order(resource_count: usize, edges: &[ExternalTransitionEdge]) -> Vec<usize> {
+    let mut adjacency = vec![BTreeSet::<usize>::new(); resource_count];
+    let mut indegree = vec![0usize; resource_count];
+    for edge in edges {
+        let source = edge.source as usize;
+        let target = edge.target as usize;
+        if source >= resource_count || target >= resource_count || source == target {
+            continue;
+        }
+        if adjacency[source].insert(target) {
+            indegree[target] += 1;
+        }
+    }
+    let mut ready = (0..resource_count)
+        .filter(|index| indegree[*index] == 0)
+        .collect::<BTreeSet<_>>();
+    let mut order = Vec::with_capacity(resource_count);
+    while let Some(index) = ready.pop_first() {
+        order.push(index);
+        for target in adjacency[index].iter().copied().collect::<Vec<_>>() {
+            indegree[target] -= 1;
+            if indegree[target] == 0 {
+                ready.insert(target);
+            }
+        }
+    }
+    if order.len() < resource_count {
+        // Keep deterministic progress on cyclic scripts; edges whose
+        // predecessor has not been encoded yet fall back to absolute entries.
+        for index in 0..resource_count {
+            if !order.contains(&index) {
+                order.push(index);
+            }
+        }
+    }
+    order
+}
+
+fn collect_resource_usages(
+    sequence: &Sequence,
+    resource_count: usize,
+) -> (Vec<ResourceUsage>, Vec<ExternalTransitionEdge>) {
     let mut usages = vec![ResourceUsage::default(); resource_count];
     collect_usage_from_steps(&sequence.steps, &mut usages);
-    usages
+    let mut visible = UsageVisible::Boot;
+    let mut external_edges = BTreeSet::new();
+    collect_transition_usage(&sequence.steps, &mut visible, &mut usages, &mut external_edges);
+    for usage in &mut usages {
+        usage.transitions.sort_unstable();
+        usage.transitions.dedup();
+    }
+    (usages, external_edges.into_iter().collect())
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum UsageVisible {
+    Boot,
+    Frame { resource: ResourceId, frame: u16 },
+}
+
+fn record_usage_play(
+    visible: &mut UsageVisible,
+    resource: ResourceId,
+    offset: u16,
+    count: u16,
+    usages: &mut [ResourceUsage],
+    external_edges: &mut BTreeSet<ExternalTransitionEdge>,
+) {
+    if let UsageVisible::Frame {
+        resource: previous_resource,
+        frame,
+    } = *visible
+    {
+        if previous_resource == resource {
+            if frame != offset {
+                if let Some(usage) = usages.get_mut(resource as usize) {
+                    usage.transitions.push(PlaybackTransition {
+                        from_frame: frame,
+                        target_offset: offset,
+                    });
+                }
+            }
+        } else {
+            external_edges.insert(ExternalTransitionEdge {
+                source: previous_resource,
+                source_frame: frame,
+                target: resource,
+                target_offset: offset,
+            });
+        }
+    }
+    *visible = UsageVisible::Frame {
+        resource,
+        frame: offset.saturating_add(count),
+    };
+}
+
+fn collect_transition_usage(
+    steps: &[SequenceStep],
+    visible: &mut UsageVisible,
+    usages: &mut [ResourceUsage],
+    external_edges: &mut BTreeSet<ExternalTransitionEdge>,
+) {
+    for step in steps {
+        match step {
+            SequenceStep::Init => *visible = UsageVisible::Boot,
+            SequenceStep::PlayFrames {
+                resource,
+                offset,
+                count,
+                ..
+            } => record_usage_play(visible, *resource, *offset, *count, usages, external_edges),
+            SequenceStep::StreamPart { previous, frames, .. } => {
+                record_usage_play(visible, *previous, 0, *frames, usages, external_edges);
+                if let Some(usage) = usages.get_mut(*previous as usize) {
+                    usage.transitions.push(PlaybackTransition {
+                        from_frame: *frames,
+                        target_offset: 0,
+                    });
+                }
+                *visible = UsageVisible::Frame {
+                    resource: *previous,
+                    frame: *frames,
+                };
+            }
+            SequenceStep::RepeatCount { count, prelude, body } => {
+                if *count == 0 {
+                    continue;
+                }
+                if prelude.is_empty() && !body.is_empty() {
+                    collect_transition_usage(body, visible, usages, external_edges);
+                    if *count > 1 {
+                        collect_transition_usage(body, visible, usages, external_edges);
+                    }
+                } else {
+                    collect_transition_usage(prelude, visible, usages, external_edges);
+                    if *count > 1 {
+                        collect_transition_usage(body, visible, usages, external_edges);
+                    }
+                }
+            }
+            SequenceStep::RepeatUntil { prelude, body, .. } => {
+                if prelude.is_empty() && !body.is_empty() {
+                    collect_transition_usage(body, visible, usages, external_edges);
+                } else {
+                    collect_transition_usage(prelude, visible, usages, external_edges);
+                }
+                // A post-check loop can run another pass, so its back edge must
+                // be bridgeable as well.
+                if !body.is_empty() {
+                    collect_transition_usage(body, visible, usages, external_edges);
+                }
+            }
+            _ => {}
+        }
+    }
 }
 
 fn collect_usage_from_steps(steps: &[SequenceStep], usages: &mut [ResourceUsage]) {
@@ -1585,7 +1780,7 @@ mod tests {
             ],
         };
 
-        let usages = collect_resource_usages(&sequence, 2);
+        let (usages, _) = collect_resource_usages(&sequence, 2);
         assert_eq!(
             usages[0].plays,
             vec![
@@ -1594,6 +1789,54 @@ mod tests {
             ]
         );
         assert_eq!(usages[1].plays, vec![PlaybackRange { offset: 0, count: 1 }]);
+    }
+
+    #[test]
+    fn script_usage_records_deduplicated_same_resource_transitions() {
+        let sequence = Sequence {
+            name: "transitions".to_string(),
+            steps: vec![
+                SequenceStep::PlayFrames {
+                    resource: 0,
+                    offset: 0,
+                    count: 2,
+                    entry: EntryMode::Unresolved,
+                },
+                SequenceStep::RepeatCount {
+                    count: 3,
+                    prelude: Vec::new(),
+                    body: vec![SequenceStep::PlayFrames {
+                        resource: 0,
+                        offset: 0,
+                        count: 2,
+                        entry: EntryMode::Unresolved,
+                    }],
+                },
+                SequenceStep::StreamPart {
+                    next: 1,
+                    previous: 0,
+                    frames: 3,
+                    entry: EntryMode::Unresolved,
+                    rewind_entry: EntryMode::Unresolved,
+                },
+            ],
+        };
+
+        let (usages, _) = collect_resource_usages(&sequence, 2);
+        assert_eq!(
+            usages[0].transitions,
+            vec![
+                PlaybackTransition {
+                    from_frame: 2,
+                    target_offset: 0,
+                },
+                PlaybackTransition {
+                    from_frame: 3,
+                    target_offset: 0,
+                },
+            ]
+        );
+        assert!(usages[1].transitions.is_empty());
     }
 
     #[test]
@@ -1628,69 +1871,58 @@ mod tests {
     }
 
     #[test]
-    fn temp_diagnose_act1_repeat_seam() {
-        let resource_path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../resources/render/001/");
-        if !resource_path.is_dir() {
-            eprintln!("SKIP: resource not found at {}", resource_path.display());
-            return;
-        }
-
-        let palette = Palette4 {
-            colors: [Color::Black, Color::Green, Color::LightGreen, Color::White],
+    fn script_usage_records_cross_resource_edges_and_encoding_order() {
+        let sequence = Sequence {
+            name: "cross-resource".to_string(),
+            steps: vec![
+                SequenceStep::PlayFrames {
+                    resource: 0,
+                    offset: 0,
+                    count: 1,
+                    entry: EntryMode::Unresolved,
+                },
+                SequenceStep::PlayFrames {
+                    resource: 1,
+                    offset: 0,
+                    count: 1,
+                    entry: EntryMode::Unresolved,
+                },
+                SequenceStep::PlayFrames {
+                    resource: 0,
+                    offset: 0,
+                    count: 1,
+                    entry: EntryMode::Unresolved,
+                },
+            ],
         };
 
-        let build = Intro::new("intro_main")
-            .drive_ready_refreshes(20)
-            .allow_absolute_entry(true)
-            .resource("act1", &resource_path, ResourceMode::MulticolorBayer2x2(palette))
-            .script(|script| {
-                script.load("act1");
-                script.wait_loaded();
-                script.palette_multicolor(palette);
-                script.repeat_count(2, |body| {
-                    body.play("act1");
-                });
-                Ok(())
-            })
-            .unwrap();
-
-        eprintln!("=== generated entries ===");
-        for entry in &build.plan.entries {
-            eprintln!(
-                "  {}@{} from {:?} -> strategy {:?} ({} bytes)",
-                entry.target_name, entry.target_offset, entry.from, entry.strategy, entry.bytes
-            );
-        }
-
-        let act1 = build.plan.resources.iter().find(|r| r.name == "act1").unwrap();
-        let layout = act1.frame_source.as_ref().unwrap().layout.as_ref().unwrap();
-        let last = layout.frame_count as usize;
-        let s_last = &layout.states[last];
-        let s_1 = &layout.states[1];
-
-        let changed: std::collections::BTreeSet<u8> = (0..256)
-            .filter(|&slot| s_last.charset[slot] != s_1.charset[slot])
-            .map(|slot| slot as u8)
-            .collect();
-        let from_used: std::collections::BTreeSet<u8> = s_last.screen.iter().copied().collect();
-        let to_used: std::collections::BTreeSet<u8> = s_1.screen.iter().copied().collect();
-
-        eprintln!("=== repeat seam S[{last}] -> S[1] ===");
-        eprintln!("  frame_count: {}", layout.frame_count);
-        eprintln!("  changed charset slots: {} {:?}", changed.len(), changed);
-        eprintln!("  from_used slots: {} {:?}", from_used.len(), from_used);
-        eprintln!("  to_used slots: {} {:?}", to_used.len(), to_used);
-        eprintln!(
-            "  CharsetThenScreen safe (changed disjoint from_used): {}",
-            changed.is_disjoint(&from_used)
+        let (usages, edges) = collect_resource_usages(&sequence, 2);
+        assert_eq!(
+            edges,
+            vec![
+                ExternalTransitionEdge {
+                    source: 0,
+                    source_frame: 1,
+                    target: 1,
+                    target_offset: 0,
+                },
+                ExternalTransitionEdge {
+                    source: 1,
+                    source_frame: 1,
+                    target: 0,
+                    target_offset: 0,
+                },
+            ]
         );
-        eprintln!(
-            "  ScreenThenCharset safe (changed disjoint to_used): {}",
-            changed.is_disjoint(&to_used)
-        );
-        eprintln!(
-            "  bridge possible: {}",
-            changed.is_disjoint(&from_used) || changed.is_disjoint(&to_used)
-        );
+        assert!(usages.iter().all(|usage| usage.transitions.is_empty()));
+        assert_eq!(resource_encoding_order(2, &edges), vec![0, 1]);
+
+        let reversed_dependency = vec![ExternalTransitionEdge {
+            source: 1,
+            source_frame: 2,
+            target: 0,
+            target_offset: 0,
+        }];
+        assert_eq!(resource_encoding_order(2, &reversed_dependency), vec![1, 0]);
     }
 }

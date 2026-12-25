@@ -1,5 +1,5 @@
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::{BTreeMap, BTreeSet},
     error, fmt, fs, io,
     path::{Path, PathBuf},
 };
@@ -16,12 +16,16 @@ use crate::{
     },
     encoder::{
         transition::{
+            build_absolute_entry_with_encoding, build_bridge_with_encoding,
             charset_delta_cost_for_changed_slots_with_encoding, choose_best_charset_update_with_encoding,
-            choose_best_text_mode_update,
+            choose_best_text_mode_update, native_frame_is_safe,
         },
         Encoder,
     },
-    evaluator::state::TextScreen,
+    evaluator::{
+        evaluate_records,
+        state::{FrameState, TextScreen},
+    },
 };
 use c64::{
     image_container::{
@@ -98,10 +102,35 @@ pub struct PlaybackRange {
     pub count: u16,
 }
 
+/// One script-observed transition that starts inside the same resource as its
+/// target. `from_frame` is the 1-based output state that is visible before the
+/// transition and `target_offset` is the 0-based playback offset entered by
+/// the transition.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub struct PlaybackTransition {
+    pub from_frame: u16,
+    pub target_offset: u16,
+}
+
 /// How the intro script uses a registered frame resource.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ResourceUsage {
     pub plays: Vec<PlaybackRange>,
+    /// Return/range edges whose predecessor is the same resource. The encoder
+    /// keeps these seams bridgeable without falling back to a state-independent
+    /// rebuild.
+    pub transitions: Vec<PlaybackTransition>,
+}
+
+/// A transition into this resource from a state owned by another resource.
+///
+/// The predecessor state is supplied by the caller after the source resource
+/// has been encoded, so the target charset can preserve the slots that are
+/// visible when the transition starts.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExternalTransition {
+    pub target_offset: u16,
+    pub from: FrameState,
 }
 
 /// A rendered frame directory such as `resources/render/001/` or
@@ -338,7 +367,21 @@ pub struct EncodedRenderResource {
 pub fn encode_render_resource(
     resource: &RenderResource,
     mode: ResourceMode,
-    _usage: &ResourceUsage,
+    usage: &ResourceUsage,
+) -> Result<EncodedRenderResource, RenderResourceError> {
+    encode_render_resource_with_predecessors(resource, mode, usage, &[])
+}
+
+/// Like [`encode_render_resource`], but also accounts for transitions from
+/// already encoded predecessor resources.
+///
+/// The optimizer considers both the native frame bytes and the transition
+/// records the planner will append for `usage` and `external_transitions`.
+pub fn encode_render_resource_with_predecessors(
+    resource: &RenderResource,
+    mode: ResourceMode,
+    usage: &ResourceUsage,
+    external_transitions: &[ExternalTransition],
 ) -> Result<EncodedRenderResource, RenderResourceError> {
     let mut images = ImageSequence::<BitCharImage>::new();
     let mut base_size: Option<(usize, usize)> = None;
@@ -401,21 +444,49 @@ pub fn encode_render_resource(
     let possible_strategies = Strategy::all_possible_strategies(&images);
     let mut best_frames = None;
     let mut best_size = usize::MAX;
+    let mut best_safe = false;
     let mut best_strategy_name = "";
     for strategy in possible_strategies {
         let name = strategy.name();
-        let mut encoded = EncodedFrames {
-            char_encoding,
-            ..EncodedFrames::default()
-        };
-        for frame in strategy.build_frames_with_encoding(&images, char_encoding) {
-            encoded.frame(frame);
-        }
-        let solution_size = encoded.byte_size();
-        if solution_size < best_size {
-            best_size = solution_size;
-            best_frames = Some(encoded);
-            best_strategy_name = name;
+        for candidate in strategy.build_frame_candidates(&images, char_encoding, usage, external_transitions) {
+            let Some(states) = candidate_states(&candidate) else {
+                continue;
+            };
+            let native_command_bytes = candidate
+                .frames
+                .iter()
+                .map(|frame| command_bytes(&frame.commands))
+                .collect::<Vec<_>>();
+            let transition_cost = transition_cost_with_fallback(
+                &states,
+                &native_command_bytes,
+                char_encoding,
+                usage,
+                external_transitions,
+            );
+            // `EncodedFrames` adds one u16 frame count in front of the native
+            // frame records; transition records are appended by the planner.
+            let native_size = size_of::<u16>()
+                + candidate
+                    .frames
+                    .iter()
+                    .map(FrameBuilder::frame_record_byte_size)
+                    .sum::<usize>();
+            let solution_size = native_size.saturating_add(transition_cost.total);
+            let safe = transition_cost.absolute_entries == 0;
+            if (safe && !best_safe) || (safe == best_safe && solution_size < best_size) {
+                let mut encoded = EncodedFrames {
+                    char_encoding,
+                    ..EncodedFrames::default()
+                };
+                for frame in candidate.frames {
+                    encoded.frame(frame);
+                }
+                best_safe = safe;
+                best_size = solution_size;
+                best_frames = Some(encoded);
+                best_strategy_name = name;
+            }
         }
     }
 
@@ -476,236 +547,765 @@ impl Strategy {
             Strategy::StaticWithDynamicCharset => build_frames_static_with_dynamic_charset(images, encoding),
         }
     }
+
+    fn build_frame_candidates(
+        &self,
+        images: &ImageSequence<BitCharImage>,
+        encoding: CharEncoding,
+        usage: &ResourceUsage,
+        external_transitions: &[ExternalTransition],
+    ) -> Vec<CandidateFrames> {
+        let mut candidates = vec![CandidateFrames::unevaluated(
+            self.build_frames_with_encoding(images, encoding),
+        )];
+        match self {
+            Strategy::Initial if !usage.transitions.is_empty() || !external_transitions.is_empty() => {
+                for constraints in seam_constraint_candidates(images.len(), &usage.transitions, external_transitions) {
+                    if let Some(frames) = build_frames_initial_with_constraints(images, encoding, &constraints) {
+                        candidates.push(CandidateFrames::unevaluated(frames));
+                    }
+                }
+            }
+            Strategy::OneCharmap if !external_transitions.is_empty() => {
+                for constraints in seam_constraint_candidates(images.len(), &[], external_transitions) {
+                    if let Some(frames) = build_frames_one_charmap_with_constraints(images, encoding, &constraints) {
+                        candidates.push(CandidateFrames::unevaluated(frames));
+                    }
+                }
+            }
+            _ => {}
+        }
+        candidates
+    }
 }
 
-/// A glyph that stays resident in one charset slot for a contiguous span of frames.
-#[derive(Debug, Clone, Copy)]
-struct GlyphSegment {
-    glyph: BitEncodedChar,
-    start_frame: usize,
-    last_use_frame: usize,
+/// One charset/frame layout produced by a strategy, optionally carrying the
+/// visual states computed while constructing it.
+struct CandidateFrames {
+    frames: Vec<FrameBuilder>,
+    states: Option<Vec<FrameState>>,
 }
 
-fn build_frames_initial(images: &ImageSequence<BitCharImage>, encoding: CharEncoding) -> Vec<FrameBuilder> {
-    if images.len() == 0 {
+impl CandidateFrames {
+    fn unevaluated(frames: Vec<FrameBuilder>) -> Self {
+        Self { frames, states: None }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum SeamAlignment {
+    /// Charset-then-screen: the target charset preserves every slot visible in
+    /// the source screen.
+    PreserveSource,
+    /// Screen-then-charset: the source charset already contains every slot
+    /// visible in the target screen.
+    PreserveTarget,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+enum SeamConstraint {
+    /// Constraint between two states of this resource.
+    Internal {
+        from_frame: usize,
+        target_state: usize,
+        alignment: SeamAlignment,
+    },
+    /// Preserve the source resource's visible charset slots in a target state.
+    External {
+        target_state: usize,
+        slots: Vec<(u8, BitEncodedChar)>,
+    },
+}
+
+fn seam_constraint_candidates(
+    frame_count: usize,
+    internal_transitions: &[PlaybackTransition],
+    external_transitions: &[ExternalTransition],
+) -> Vec<Vec<SeamConstraint>> {
+    const MAX_CANDIDATES: usize = 64;
+
+    let mut options = Vec::with_capacity(internal_transitions.len() + external_transitions.len());
+    for transition in internal_transitions {
+        let from_frame = transition.from_frame as usize;
+        let offset = transition.target_offset as usize;
+        if from_frame == 0 || from_frame > frame_count || offset >= frame_count {
+            return Vec::new();
+        }
+        let output_state = offset + 1;
+        let mut choices = vec![
+            SeamConstraint::Internal {
+                from_frame,
+                target_state: output_state,
+                alignment: SeamAlignment::PreserveSource,
+            },
+            SeamConstraint::Internal {
+                from_frame,
+                target_state: output_state,
+                alignment: SeamAlignment::PreserveTarget,
+            },
+        ];
+        if offset > 0 {
+            let input_state = offset;
+            choices.push(SeamConstraint::Internal {
+                from_frame,
+                target_state: input_state,
+                alignment: SeamAlignment::PreserveSource,
+            });
+            choices.push(SeamConstraint::Internal {
+                from_frame,
+                target_state: input_state,
+                alignment: SeamAlignment::PreserveTarget,
+            });
+        }
+        options.push(choices);
+    }
+    for transition in external_transitions {
+        let offset = transition.target_offset as usize;
+        if offset >= frame_count {
+            continue;
+        }
+        let slots = visible_charset_slots(&transition.from);
+        let mut choices = vec![SeamConstraint::External {
+            target_state: offset + 1,
+            slots: slots.clone(),
+        }];
+        if offset > 0 {
+            choices.push(SeamConstraint::External {
+                target_state: offset,
+                slots,
+            });
+        }
+        options.push(choices);
+    }
+    if options.is_empty() {
         return Vec::new();
     }
 
-    let frame_count = images.len();
-    let mut usages = BTreeMap::<BitEncodedChar, Vec<usize>>::new();
-    let mut frame_glyphs = Vec::<Vec<BitEncodedChar>>::with_capacity(frame_count);
-    for (index, image) in images.iter().enumerate() {
-        let frame = index + 1;
-        let mut unique = image.all_unique_chars().into_iter().collect::<Vec<_>>();
-        unique.sort_unstable();
-        for glyph in &unique {
-            usages.entry(*glyph).or_default().push(frame);
+    // The unconstrained candidate is always evaluated too. Enumerate full
+    // constraint coverage first so truncation can never drop all ways to make
+    // a transition safe; then try combinations that leave some seams to the
+    // naturally allocated layout.
+    let mut result = Vec::<Vec<SeamConstraint>>::new();
+    let mut seen = BTreeSet::<Vec<SeamConstraint>>::new();
+    fn visit(
+        index: usize,
+        options: &[Vec<SeamConstraint>],
+        current: &mut Vec<Option<SeamConstraint>>,
+        allow_omitted: bool,
+        result: &mut Vec<Vec<SeamConstraint>>,
+        seen: &mut BTreeSet<Vec<SeamConstraint>>,
+    ) {
+        if result.len() >= MAX_CANDIDATES {
+            return;
         }
-        frame_glyphs.push(unique);
+        if index == options.len() {
+            if allow_omitted && !current.iter().any(Option::is_none) {
+                return;
+            }
+            let mut constraints = current.iter().flatten().cloned().collect::<Vec<_>>();
+            constraints.sort();
+            constraints.dedup();
+            if !constraints.is_empty() && seen.insert(constraints.clone()) {
+                result.push(constraints);
+            }
+            return;
+        }
+        for choice in &options[index] {
+            current.push(Some(choice.clone()));
+            visit(index + 1, options, current, allow_omitted, result, seen);
+            current.pop();
+        }
+        if allow_omitted {
+            current.push(None);
+            visit(index + 1, options, current, allow_omitted, result, seen);
+            current.pop();
+        }
+    }
+    let mut current = Vec::with_capacity(options.len());
+    visit(0, &options, &mut current, false, &mut result, &mut seen);
+    visit(0, &options, &mut current, true, &mut result, &mut seen);
+    result
+}
+
+fn visible_charset_slots(state: &FrameState) -> Vec<(u8, BitEncodedChar)> {
+    let used = state.screen.iter().copied().collect::<BTreeSet<_>>();
+    used.into_iter()
+        .map(|slot| (slot, state.charset[slot as usize]))
+        .collect()
+}
+
+fn command_bytes(commands: &[Command]) -> usize {
+    commands.iter().map(Command::byte_size).sum()
+}
+
+fn candidate_states(candidate: &CandidateFrames) -> Option<Vec<FrameState>> {
+    if let Some(states) = &candidate.states {
+        return Some(states.clone());
+    }
+    let records = candidate
+        .frames
+        .iter()
+        .map(FrameBuilder::frame_record_bytes)
+        .collect::<Vec<_>>();
+    let states = evaluate_records(&records).ok()?;
+    Some(states.iter().map(FrameState::from_state).collect())
+}
+
+/// Cost of the smallest safe transition record from `from` into `offset`, or
+/// `None` when neither aligned bridge is safe.
+fn safe_transition_cost(
+    states: &[FrameState],
+    native_command_bytes: &[usize],
+    encoding: CharEncoding,
+    from: &FrameState,
+    offset: usize,
+) -> Option<usize> {
+    if offset >= native_command_bytes.len() || offset + 1 >= states.len() {
+        return None;
+    }
+    let input = &states[offset];
+    let output = &states[offset + 1];
+    // Record = u16 command count + bridge + optional native commands + GOTO.
+    let entry_overhead = size_of::<u16>() + 4;
+    let mut best = usize::MAX;
+    if native_frame_is_safe(input, output) {
+        if let Some(bridge) = build_bridge_with_encoding(from, input, encoding) {
+            best = best.min(command_bytes(&bridge.commands) + native_command_bytes[offset] + entry_overhead);
+        }
+    }
+    if let Some(bridge) = build_bridge_with_encoding(from, output, encoding) {
+        best = best.min(command_bytes(&bridge.commands) + entry_overhead);
+    }
+    (best != usize::MAX).then_some(best)
+}
+
+fn absolute_entry_cost(target: &FrameState, encoding: CharEncoding) -> usize {
+    let bridge = build_absolute_entry_with_encoding(target, encoding);
+    command_bytes(&bridge) + size_of::<u16>() + 4
+}
+
+/// Cost of the transition records the planner will append for `usage`, or
+/// `None` when at least one required transition has no safe bridge. This
+/// matches `MasterPlanner::build_entry` with `TransitionStrategy::Auto`.
+#[cfg(test)]
+fn transition_cost_estimate(
+    states: &[FrameState],
+    native_command_bytes: &[usize],
+    encoding: CharEncoding,
+    usage: &ResourceUsage,
+) -> Option<usize> {
+    let mut total = 0usize;
+    for transition in &usage.transitions {
+        let from_index = transition.from_frame as usize;
+        if from_index == 0 || from_index >= states.len() {
+            return None;
+        }
+        let cost = safe_transition_cost(
+            states,
+            native_command_bytes,
+            encoding,
+            &states[from_index],
+            transition.target_offset as usize,
+        )?;
+        total = total.saturating_add(cost);
+    }
+    Some(total)
+}
+
+struct TransitionCost {
+    total: usize,
+    /// Transitions that can only be bridged by the state-independent fallback.
+    absolute_entries: usize,
+}
+
+fn transition_cost_with_fallback(
+    states: &[FrameState],
+    native_command_bytes: &[usize],
+    encoding: CharEncoding,
+    usage: &ResourceUsage,
+    external_transitions: &[ExternalTransition],
+) -> TransitionCost {
+    let mut total = 0usize;
+    let mut absolute_entries = 0usize;
+    let mut add = |safe: Option<usize>, target: &FrameState| match safe {
+        Some(cost) => total = total.saturating_add(cost),
+        None => {
+            absolute_entries += 1;
+            total = total.saturating_add(absolute_entry_cost(target, encoding));
+        }
+    };
+    for transition in &usage.transitions {
+        let from_index = transition.from_frame as usize;
+        let offset = transition.target_offset as usize;
+        if from_index == 0 || from_index >= states.len() || offset + 1 >= states.len() {
+            continue;
+        }
+        let safe = safe_transition_cost(states, native_command_bytes, encoding, &states[from_index], offset);
+        add(safe, &states[offset + 1]);
+    }
+    for transition in external_transitions {
+        let offset = transition.target_offset as usize;
+        if offset + 1 >= states.len() || offset >= native_command_bytes.len() {
+            continue;
+        }
+        let safe = safe_transition_cost(states, native_command_bytes, encoding, &transition.from, offset);
+        add(safe, &states[offset + 1]);
+    }
+    TransitionCost {
+        total,
+        absolute_entries,
+    }
+}
+
+#[derive(Debug, Clone)]
+struct ResidencySegment {
+    glyph: BitEncodedChar,
+    start_frame: usize,
+    last_screen_frame: usize,
+    last_any_frame: usize,
+}
+
+impl ResidencySegment {
+    fn interval(&self) -> (usize, usize) {
+        let end = self
+            .start_frame
+            .max(self.last_screen_frame + 1)
+            .max(self.last_any_frame);
+        (self.start_frame, end)
+    }
+}
+
+struct UnionFind {
+    parent: Vec<usize>,
+}
+
+impl UnionFind {
+    fn new(count: usize) -> Self {
+        Self {
+            parent: (0..count).collect(),
+        }
     }
 
-    // Start with the glyphs that appear first. Filling all slots at frame 1 keeps the
-    // initial upload a single full-range update and guarantees those glyphs are resident
-    // before any slot needs to be evicted.
-    let mut initial_glyphs = usages
+    fn find(&mut self, item: usize) -> usize {
+        let mut root = item;
+        while self.parent[root] != root {
+            root = self.parent[root];
+        }
+        let mut cursor = item;
+        while self.parent[cursor] != cursor {
+            let next = self.parent[cursor];
+            self.parent[cursor] = root;
+            cursor = next;
+        }
+        root
+    }
+
+    fn union(&mut self, first: usize, second: usize) {
+        let first_root = self.find(first);
+        let second_root = self.find(second);
+        if first_root != second_root {
+            let (keep, drop) = if first_root < second_root {
+                (first_root, second_root)
+            } else {
+                (second_root, first_root)
+            };
+            self.parent[drop] = keep;
+        }
+    }
+}
+
+fn next_required_frame(usages: &BTreeMap<BitEncodedChar, Vec<usize>>, glyph: BitEncodedChar, after: usize) -> usize {
+    usages[&glyph]
+        .iter()
+        .copied()
+        .find(|frame| *frame > after)
+        .unwrap_or(usize::MAX)
+}
+
+fn build_frames_initial(images: &ImageSequence<BitCharImage>, encoding: CharEncoding) -> Vec<FrameBuilder> {
+    build_frames_initial_with_constraints(images, encoding, &[])
+        .expect("unconstrained initial charset allocation must be feasible")
+}
+
+fn build_frames_initial_with_constraints(
+    images: &ImageSequence<BitCharImage>,
+    encoding: CharEncoding,
+    constraints: &[SeamConstraint],
+) -> Option<Vec<FrameBuilder>> {
+    if images.len() == 0 {
+        return Some(Vec::new());
+    }
+
+    let frame_count = images.len();
+    let mut frame_screen = Vec::<Vec<BitEncodedChar>>::with_capacity(frame_count);
+    for image in images.iter() {
+        let mut unique = image.all_unique_chars().into_iter().collect::<Vec<_>>();
+        unique.sort_unstable();
+        frame_screen.push(unique);
+    }
+
+    // A seam can require glyphs to be resident in a state even when the
+    // screen does not reference them (the counterpart frame's visible glyphs).
+    let mut extra = vec![BTreeSet::<BitEncodedChar>::new(); frame_count + 1];
+    for constraint in constraints {
+        match constraint {
+            SeamConstraint::Internal {
+                from_frame,
+                target_state,
+                alignment,
+            } => {
+                if *from_frame == 0 || *from_frame > frame_count || *target_state == 0 || *target_state > frame_count {
+                    return None;
+                }
+                let source_screen = &frame_screen[*from_frame - 1];
+                let target_screen = &frame_screen[*target_state - 1];
+                match alignment {
+                    SeamAlignment::PreserveSource => {
+                        for &glyph in source_screen {
+                            if target_screen.binary_search(&glyph).is_err() {
+                                extra[*target_state].insert(glyph);
+                            }
+                        }
+                    }
+                    SeamAlignment::PreserveTarget => {
+                        for &glyph in target_screen {
+                            if source_screen.binary_search(&glyph).is_err() {
+                                extra[*from_frame].insert(glyph);
+                            }
+                        }
+                    }
+                }
+            }
+            SeamConstraint::External { target_state, slots } => {
+                if *target_state == 0 || *target_state > frame_count {
+                    return None;
+                }
+                for (_, glyph) in slots {
+                    if frame_screen[*target_state - 1].binary_search(glyph).is_err() {
+                        extra[*target_state].insert(*glyph);
+                    }
+                }
+            }
+        }
+    }
+
+    let mut frame_required = Vec::<Vec<BitEncodedChar>>::with_capacity(frame_count);
+    for frame in 1..=frame_count {
+        let mut required = frame_screen[frame - 1].clone();
+        for &glyph in &extra[frame] {
+            if let Err(index) = required.binary_search(&glyph) {
+                required.insert(index, glyph);
+            }
+        }
+        if required.len() > 256 {
+            return None;
+        }
+        frame_required.push(required);
+    }
+
+    let mut usages = BTreeMap::<BitEncodedChar, Vec<usize>>::new();
+    for (index, required) in frame_required.iter().enumerate() {
+        for &glyph in required {
+            usages.entry(glyph).or_default().push(index + 1);
+        }
+    }
+    let slot_count = usages.len().min(256);
+
+    let mut initial: BTreeSet<BitEncodedChar> = frame_required[0].iter().copied().collect();
+    if initial.len() > slot_count {
+        return None;
+    }
+    let mut by_first_use = usages
         .iter()
         .map(|(glyph, frames)| (frames[0], *glyph))
         .collect::<Vec<_>>();
+    by_first_use.sort_unstable();
+    for (_, glyph) in by_first_use {
+        if initial.len() == slot_count {
+            break;
+        }
+        initial.insert(glyph);
+    }
+    let mut initial_glyphs = initial
+        .into_iter()
+        .map(|glyph| (usages[&glyph][0], glyph))
+        .collect::<Vec<_>>();
     initial_glyphs.sort_unstable();
-    let slot_count = initial_glyphs.len().min(256);
-    initial_glyphs.truncate(slot_count);
 
-    let next_use = |glyph: BitEncodedChar, after_frame: usize| -> usize {
-        usages[&glyph]
-            .iter()
-            .copied()
-            .find(|frame| *frame > after_frame)
-            .unwrap_or(usize::MAX)
-    };
-
-    // First pass: run Belady's offline cache policy to determine the minimal set of glyph
-    // residency segments needed by the animation. A segment starts when a missing glyph is
-    // loaded and lasts until its last use before the next eviction (plus the visibility guard
-    // frame, applied when assigning slots below).
-    let mut segments = Vec::<GlyphSegment>::new();
-    let mut current_segment = HashMap::<BitEncodedChar, usize>::with_capacity(slot_count);
-    let mut slots = vec![None::<BitEncodedChar>; slot_count];
-    let mut glyph_slots = HashMap::<BitEncodedChar, u8>::with_capacity(slot_count);
-    for (slot, (_, glyph)) in initial_glyphs.into_iter().enumerate() {
-        slots[slot] = Some(glyph);
-        glyph_slots.insert(glyph, slot as u8);
+    let mut segments = Vec::<ResidencySegment>::new();
+    let mut resident = BTreeMap::<BitEncodedChar, usize>::new();
+    for (_, glyph) in initial_glyphs {
         let segment = segments.len();
-        segments.push(GlyphSegment {
+        segments.push(ResidencySegment {
             glyph,
             start_frame: 1,
-            last_use_frame: 0,
+            last_screen_frame: 0,
+            last_any_frame: 0,
         });
-        current_segment.insert(glyph, segment);
+        resident.insert(glyph, segment);
     }
 
+    let mut frame_segment = vec![BTreeMap::<BitEncodedChar, usize>::new(); frame_count + 1];
     for frame_index in 0..frame_count {
         let frame = frame_index + 1;
-        let needed = &frame_glyphs[frame_index];
-        let previous_needed = if frame_index == 0 {
+        let needed = &frame_required[frame_index];
+        let previous_screen = if frame_index == 0 {
             &[][..]
         } else {
-            &frame_glyphs[frame_index - 1]
+            &frame_screen[frame_index - 1][..]
         };
-
         let missing = needed
             .iter()
             .copied()
-            .filter(|glyph| !glyph_slots.contains_key(glyph))
+            .filter(|glyph| !resident.contains_key(glyph))
             .collect::<Vec<_>>();
         for glyph in missing {
-            let slot = if let Some((slot, _)) = slots.iter().enumerate().find(|(_, slot)| slot.is_none()) {
-                slot
+            if resident.len() < slot_count {
+                let segment = segments.len();
+                segments.push(ResidencySegment {
+                    glyph,
+                    start_frame: frame,
+                    last_screen_frame: 0,
+                    last_any_frame: 0,
+                });
+                resident.insert(glyph, segment);
             } else {
-                // While screen `frame - 1` is visible, its slots cannot be changed. Also
-                // keep glyphs needed by the frame being built. Evict the remaining glyph
-                // whose next use is farthest away (Belady's offline cache policy).
-                let (slot, victim) = slots
+                let victim = resident
                     .iter()
-                    .enumerate()
-                    .filter_map(|(slot, resident)| resident.map(|resident| (slot, resident)))
-                    .filter(|(_, resident)| {
-                        previous_needed.binary_search(resident).is_err() && needed.binary_search(resident).is_err()
+                    .filter(|(resident_glyph, _)| {
+                        previous_screen.binary_search(resident_glyph).is_err()
+                            && needed.binary_search(resident_glyph).is_err()
                     })
-                    .max_by_key(|(slot, resident)| (next_use(*resident, frame), *resident, *slot))
-                    .expect("no evictable charset slot");
-                glyph_slots.remove(&victim);
-                current_segment.remove(&victim);
-                slot
-            };
-            slots[slot] = Some(glyph);
-            glyph_slots.insert(glyph, slot as u8);
-            let segment = segments.len();
-            segments.push(GlyphSegment {
-                glyph,
-                start_frame: frame,
-                last_use_frame: frame,
-            });
-            current_segment.insert(glyph, segment);
+                    .max_by_key(|(resident_glyph, _)| {
+                        (next_required_frame(&usages, **resident_glyph, frame), **resident_glyph)
+                    })
+                    .map(|(resident_glyph, _)| *resident_glyph);
+                let Some(victim) = victim else {
+                    return None;
+                };
+                resident.remove(&victim);
+                let segment = segments.len();
+                segments.push(ResidencySegment {
+                    glyph,
+                    start_frame: frame,
+                    last_screen_frame: 0,
+                    last_any_frame: 0,
+                });
+                resident.insert(glyph, segment);
+            }
         }
 
-        for glyph in needed {
-            if let Some(&segment) = current_segment.get(glyph) {
-                segments[segment].last_use_frame = frame;
+        for &glyph in needed {
+            let segment = *resident.get(&glyph)?;
+            frame_segment[frame].insert(glyph, segment);
+            let segment = &mut segments[segment];
+            segment.last_any_frame = frame;
+            if frame_screen[frame_index].binary_search(&glyph).is_ok() {
+                segment.last_screen_frame = frame;
             }
         }
     }
 
-    // Second pass: color the residency segments into charset slots. Slots are intervals of
-    // time; a segment ending at frame `last_use_frame` keeps its slot unchanged through the
-    // following transition frame, so the slot becomes available again at
-    // `last_use_frame + 2`. At each start frame, order segments by
-    // `(last_use_frame, segment_id)` so earlier-ending segments are placed first, and choose
-    // free slots that minimize the exact indexed/ranged charset command cost. A later local
-    // search over physical slot permutations aligns frequently co-changing slots to reduce
-    // that cost further.
-    let mut starts_by_frame = vec![Vec::<usize>::new(); frame_count + 1];
-    for (segment_id, segment) in segments.iter().enumerate() {
-        starts_by_frame[segment.start_frame].push(segment_id);
-    }
-    for group in &mut starts_by_frame {
-        group.sort_by_key(|segment_id| (segments[*segment_id].last_use_frame, *segment_id));
-    }
-
-    let mut slot_of_segment = vec![0usize; segments.len()];
-    let mut available_at = vec![0usize; slot_count];
-    for frame in 1..=frame_count {
-        let group = &starts_by_frame[frame];
-        if group.is_empty() {
-            continue;
-        }
-        let free = (0..slot_count)
-            .filter(|slot| available_at[*slot] <= frame)
-            .collect::<Vec<_>>();
-        assert!(
-            free.len() >= group.len(),
-            "not enough free charset slots at frame {frame}: free={} needed={}",
-            free.len(),
-            group.len()
-        );
-        let chosen = if frame == 1 {
-            free
-        } else {
-            let mut chosen = Vec::<usize>::with_capacity(group.len());
-            let mut free_left = free;
-            let mut sorted_positions = Vec::<usize>::with_capacity(group.len());
-            for _ in 0..group.len() {
-                if chosen.is_empty() {
-                    let slot = free_left.remove(0);
-                    chosen.push(slot);
-                    sorted_positions.push(slot);
-                } else {
-                    let mut best_index = 0;
-                    let mut best_cost = usize::MAX;
-                    for (index, &candidate) in free_left.iter().enumerate() {
-                        let mut positions = sorted_positions.clone();
-                        positions.push(candidate);
-                        positions.sort_unstable();
-                        let cost = charset_delta_cost_for_changed_slots_with_encoding(&positions, encoding);
-                        if cost < best_cost {
-                            best_cost = cost;
-                            best_index = index;
-                        }
+    let segment_count = segments.len();
+    let mut unions = UnionFind::new(segment_count);
+    for constraint in constraints {
+        if let SeamConstraint::Internal {
+            from_frame,
+            target_state,
+            alignment,
+        } = constraint
+        {
+            match alignment {
+                SeamAlignment::PreserveSource => {
+                    for &glyph in &frame_screen[*from_frame - 1] {
+                        let source = *frame_segment[*from_frame].get(&glyph)?;
+                        let target = *frame_segment[*target_state].get(&glyph)?;
+                        unions.union(source, target);
                     }
-                    let slot = free_left.remove(best_index);
-                    chosen.push(slot);
-                    sorted_positions.push(slot);
-                    sorted_positions.sort_unstable();
+                }
+                SeamAlignment::PreserveTarget => {
+                    for &glyph in &frame_screen[*target_state - 1] {
+                        let target = *frame_segment[*target_state].get(&glyph)?;
+                        let source = *frame_segment[*from_frame].get(&glyph)?;
+                        unions.union(source, target);
+                    }
                 }
             }
-            chosen.sort_unstable();
-            chosen
-        };
-        for (index, &segment_id) in group.iter().enumerate() {
-            let slot = chosen[index];
-            slot_of_segment[segment_id] = slot;
-            available_at[slot] = segments[segment_id].last_use_frame + 2;
         }
     }
 
-    // Reconstruct the charset contents. Slots keep their previous glyph until a new segment
-    // starts in that slot, matching the actual C64 memory state and making delta encoding
-    // perform only the uploads that the slot assignment requires.
-    let mut charmap_per_frame = Vec::<Vec<u64>>::with_capacity(frame_count);
-    let mut current_charset = vec![0_u64; slot_count];
+    let mut group_of_segment = vec![0usize; segment_count];
+    let mut group_members = Vec::<Vec<usize>>::new();
+    let mut root_groups = BTreeMap::<usize, usize>::new();
+    for segment in 0..segment_count {
+        let root = unions.find(segment);
+        let group = *root_groups.entry(root).or_insert_with(|| {
+            group_members.push(Vec::new());
+            group_members.len() - 1
+        });
+        group_of_segment[segment] = group;
+        group_members[group].push(segment);
+    }
+
+    struct SegmentGroup {
+        intervals: Vec<(usize, usize)>,
+        earliest_start: usize,
+        first_end: usize,
+    }
+
+    let mut groups = Vec::<SegmentGroup>::with_capacity(group_members.len());
+    for members in group_members {
+        let mut intervals = members
+            .iter()
+            .map(|segment| segments[*segment].interval())
+            .collect::<Vec<_>>();
+        intervals.sort_unstable();
+        if intervals.windows(2).any(|window| window[0].1 >= window[1].0) {
+            return None;
+        }
+        let earliest_start = intervals[0].0;
+        let first_end = intervals
+            .iter()
+            .find(|(start, _)| *start == earliest_start)
+            .map(|(_, end)| *end)
+            .unwrap_or(usize::MAX);
+        groups.push(SegmentGroup {
+            intervals,
+            earliest_start,
+            first_end,
+        });
+    }
+
+    let mut starts_by_frame = vec![Vec::<usize>::new(); frame_count + 1];
+    for (segment, value) in segments.iter().enumerate() {
+        starts_by_frame[value.start_frame].push(segment);
+    }
+
+    let mut pinned_group_slot = vec![None::<usize>; groups.len()];
+    for constraint in constraints {
+        if let SeamConstraint::External { target_state, slots } = constraint {
+            for (slot, glyph) in slots {
+                let segment = *frame_segment[*target_state].get(glyph)?;
+                let group = group_of_segment[segment];
+                let slot = *slot as usize;
+                match pinned_group_slot[group] {
+                    Some(existing) if existing != slot => return None,
+                    _ => pinned_group_slot[group] = Some(slot),
+                }
+            }
+        }
+    }
+    let max_pinned_slot = pinned_group_slot.iter().flatten().copied().max();
+    let physical_slot_count = slot_count.max(max_pinned_slot.map(|slot| slot + 1).unwrap_or(0));
+    if physical_slot_count > 256 {
+        return None;
+    }
+
+    let mut group_slot = vec![None::<usize>; groups.len()];
+    let mut slot_intervals = vec![Vec::<(usize, usize)>::new(); physical_slot_count];
+    let mut pinned_logical_slot = vec![false; physical_slot_count];
+    for (group, pinned) in pinned_group_slot.iter().enumerate() {
+        let Some(slot) = *pinned else {
+            continue;
+        };
+        for &(start, end) in &groups[group].intervals {
+            if slot_intervals[slot]
+                .iter()
+                .any(|(existing_start, existing_end)| !(end < *existing_start || *existing_end < start))
+            {
+                return None;
+            }
+        }
+        slot_intervals[slot].extend_from_slice(&groups[group].intervals);
+        group_slot[group] = Some(slot);
+        pinned_logical_slot[slot] = true;
+    }
+
     for frame in 1..=frame_count {
-        for &segment_id in &starts_by_frame[frame] {
-            current_charset[slot_of_segment[segment_id]] = segments[segment_id].glyph;
+        let mut fixed_changed = Vec::<usize>::new();
+        for &segment in &starts_by_frame[frame] {
+            let group = group_of_segment[segment];
+            if let Some(slot) = group_slot[group] {
+                fixed_changed.push(slot);
+            }
+        }
+        fixed_changed.sort_unstable();
+
+        let mut new_groups = (0..groups.len())
+            .filter(|group| group_slot[*group].is_none() && groups[*group].earliest_start == frame)
+            .collect::<Vec<_>>();
+        new_groups.sort_unstable_by_key(|group| (groups[*group].first_end, *group));
+
+        for group in new_groups {
+            let intervals = &groups[group].intervals;
+            let mut best_slot = None;
+            let mut best_cost = usize::MAX;
+            for slot in 0..physical_slot_count {
+                let free = slot_intervals[slot].iter().all(|(existing_start, existing_end)| {
+                    intervals
+                        .iter()
+                        .all(|(start, end)| end < existing_start || existing_end < start)
+                });
+                if !free {
+                    continue;
+                }
+                let mut changed = fixed_changed.clone();
+                changed.push(slot);
+                changed.sort_unstable();
+                let cost = charset_delta_cost_for_changed_slots_with_encoding(&changed, encoding);
+                if cost < best_cost {
+                    best_cost = cost;
+                    best_slot = Some(slot);
+                }
+            }
+            let slot = best_slot?;
+            group_slot[group] = Some(slot);
+            slot_intervals[slot].extend_from_slice(intervals);
+            fixed_changed.push(slot);
+            fixed_changed.sort_unstable();
+        }
+    }
+
+    let mut slot_of_segment = vec![0usize; segment_count];
+    for (segment, slot) in slot_of_segment.iter_mut().enumerate() {
+        *slot = group_slot[group_of_segment[segment]]?;
+    }
+
+    let mut charmap_per_frame = Vec::<Vec<u64>>::with_capacity(frame_count);
+    let mut current_charset = vec![0_u64; physical_slot_count];
+    for frame in 1..=frame_count {
+        for &segment in &starts_by_frame[frame] {
+            current_charset[slot_of_segment[segment]] = segments[segment].glyph;
         }
         charmap_per_frame.push(current_charset.clone());
     }
-
-    let changed_logical_slots = (1..frame_count)
-        .map(|frame_index| {
-            (0..slot_count)
-                .filter(|slot| charmap_per_frame[frame_index - 1][*slot] != charmap_per_frame[frame_index][*slot])
-                .collect::<Vec<_>>()
-        })
-        .collect::<Vec<_>>();
-    let logical_to_physical = optimize_charset_slot_order(&changed_logical_slots, slot_count, encoding);
-
-    let mut glyph_logical_slot = HashMap::<BitEncodedChar, u8>::with_capacity(slot_count);
     let mut screen_per_frame = Vec::<UpdateTextModeScreen>::with_capacity(frame_count);
     for frame in 1..=frame_count {
-        for &segment_id in &starts_by_frame[frame] {
-            glyph_logical_slot.insert(segments[segment_id].glyph, slot_of_segment[segment_id] as u8);
-        }
         let image = &images[frame - 1];
         let mut screen = UpdateTextModeScreen::default();
         for (offset, glyph) in image.chars.iter().enumerate() {
-            screen.chars[offset] = *glyph_logical_slot
-                .get(glyph)
-                .unwrap_or_else(|| panic!("no character slot assigned for glyph {glyph:016X}"));
+            let segment = *frame_segment[frame].get(glyph)?;
+            screen.chars[offset] = slot_of_segment[segment] as u8;
         }
         screen_per_frame.push(screen);
     }
 
+    let changed_logical_slots = (1..frame_count)
+        .map(|frame_index| {
+            (0..physical_slot_count)
+                .filter(|slot| charmap_per_frame[frame_index - 1][*slot] != charmap_per_frame[frame_index][*slot])
+                .collect::<Vec<_>>()
+        })
+        .collect::<Vec<_>>();
+    let logical_to_physical = optimize_charset_slot_order(
+        &changed_logical_slots,
+        physical_slot_count,
+        encoding,
+        &pinned_logical_slot,
+    );
+
     for charmap in &mut charmap_per_frame {
-        let mut physical = vec![0_u64; slot_count];
+        let mut physical = vec![0_u64; physical_slot_count];
         for (logical, data) in charmap.iter().enumerate() {
             physical[logical_to_physical[logical] as usize] = *data;
         }
@@ -735,20 +1335,11 @@ fn build_frames_initial(images: &ImageSequence<BitCharImage>, encoding: CharEnco
         }
 
         let (commands, _) = if frame_index == 0 {
-            // Frame 1 can be entered from the boot state, where the screen content is
-            // unknown, so its screen update must be state-independent. Clearing the
-            // screen to its most used char and writing the cells that differ from it
-            // (or a full update) renders the same image whatever the screen held
-            // before playback.
             let screen = &screen_per_frame[frame_index];
             choose_best_text_mode_update(&screen.chars, &screen.chars, false, true)
         } else {
             let previous_screen = &screen_per_frame[frame_index - 1];
             let screen = &screen_per_frame[frame_index];
-
-            // Character updates are applied while the previous frame is still visible. A slot that
-            // is on screen at that moment must not change, or the animation shows a mix of old and
-            // new glyphs.
             let from_charset = &charmap_per_frame[frame_index - 1];
             debug_assert!(
                 from_charset
@@ -758,19 +1349,21 @@ fn build_frames_initial(images: &ImageSequence<BitCharImage>, encoding: CharEnco
                     .all(|(slot, (from, to))| from == to || !previous_screen.chars.contains(&(slot as u8))),
                 "frame {frame} updates a character slot that is still visible in the previous frame"
             );
-
-            // Do not clear the text screen: the previous frame is still visible while commands are
-            // processed, so a clear would flash the whole screen before the new characters are written.
-            // RLE and partial updates only write the cells that actually change.
             choose_best_text_mode_update(&previous_screen.chars, &screen.chars, true, false)
         };
         demo_frame.extend(&commands);
         result.push(demo_frame);
     }
-    result
+    Some(result)
 }
 
-fn optimize_charset_slot_order(changed_per_frame: &[Vec<usize>], slot_count: usize, encoding: CharEncoding) -> Vec<u8> {
+fn optimize_charset_slot_order(
+    changed_per_frame: &[Vec<usize>],
+    slot_count: usize,
+    encoding: CharEncoding,
+    pinned_slots: &[bool],
+) -> Vec<u8> {
+    assert_eq!(pinned_slots.len(), slot_count);
     let frame_sets = changed_per_frame
         .iter()
         .filter(|changed| !changed.is_empty())
@@ -806,7 +1399,13 @@ fn optimize_charset_slot_order(changed_per_frame: &[Vec<usize>], slot_count: usi
         let mut best_delta = 0_isize;
         let mut best_swap = None;
         for first in 0..slot_count {
+            if pinned_slots[first] {
+                continue;
+            }
             for second in (first + 1)..slot_count {
+                if pinned_slots[second] {
+                    continue;
+                }
                 if slot_frames[first].is_empty() && slot_frames[second].is_empty() {
                     continue;
                 }
@@ -917,11 +1516,72 @@ fn optimize_charset_slot_order(changed_per_frame: &[Vec<usize>], slot_count: usi
 }
 
 fn build_frames_one_charmap(images: &ImageSequence<BitCharImage>, encoding: CharEncoding) -> Vec<FrameBuilder> {
+    build_frames_one_charmap_with_constraints(images, encoding, &[])
+        .expect("unconstrained one-charmap allocation must be feasible")
+}
+
+fn build_frames_one_charmap_with_constraints(
+    images: &ImageSequence<BitCharImage>,
+    encoding: CharEncoding,
+    constraints: &[SeamConstraint],
+) -> Option<Vec<FrameBuilder>> {
     let mut result = vec![];
 
+    let mut slot_glyph = vec![None::<BitEncodedChar>; 256];
+    let mut glyph_slot = BTreeMap::<BitEncodedChar, u8>::new();
+    for constraint in constraints {
+        if let SeamConstraint::External { target_state, slots } = constraint {
+            if *target_state == 0 || *target_state > images.len() {
+                return None;
+            }
+            for (slot, glyph) in slots {
+                let slot_index = *slot as usize;
+                if let Some(existing) = slot_glyph[slot_index] {
+                    if existing != *glyph {
+                        return None;
+                    }
+                } else {
+                    slot_glyph[slot_index] = Some(*glyph);
+                }
+                if let Some(existing) = glyph_slot.get(glyph) {
+                    if *existing != *slot {
+                        return None;
+                    }
+                } else {
+                    glyph_slot.insert(*glyph, *slot);
+                }
+            }
+        }
+    }
+
     let chars = images.all_unique_chars();
-    let mut charmap = chars.into_iter().collect::<Vec<BitEncodedChar>>();
-    charmap.sort();
+    let mut remaining = chars
+        .into_iter()
+        .filter(|glyph| !glyph_slot.contains_key(glyph))
+        .collect::<Vec<BitEncodedChar>>();
+    remaining.sort_unstable();
+    let mut free_slot = 0usize;
+    for glyph in remaining {
+        while free_slot < 256 && slot_glyph[free_slot].is_some() {
+            free_slot += 1;
+        }
+        if free_slot >= 256 {
+            return None;
+        }
+        slot_glyph[free_slot] = Some(glyph);
+        glyph_slot.insert(glyph, free_slot as u8);
+        free_slot += 1;
+    }
+
+    let charmap_len = slot_glyph
+        .iter()
+        .rposition(|glyph| glyph.is_some())
+        .map(|slot| slot + 1)
+        .unwrap_or(0);
+    let charmap = slot_glyph[..charmap_len]
+        .iter()
+        .map(|glyph| glyph.unwrap_or(0))
+        .collect::<Vec<BitEncodedChar>>();
 
     let mut text_screen = TextScreen::default();
     for (index, image) in images.iter().enumerate() {
@@ -929,12 +1589,7 @@ fn build_frames_one_charmap(images: &ImageSequence<BitCharImage>, encoding: Char
         let frame = index + 1;
         let mut new_text_screen = TextScreen::default();
         for (screen_index, char) in image.chars.iter().enumerate() {
-            let screen_char = charmap
-                .iter()
-                .enumerate()
-                .find(|(_screen_char, char_in_map)| char == *char_in_map)
-                .unwrap()
-                .0 as u8;
+            let screen_char = *glyph_slot.get(char)?;
             new_text_screen.screen_chars[screen_index] = screen_char;
         }
 
@@ -963,7 +1618,7 @@ fn build_frames_one_charmap(images: &ImageSequence<BitCharImage>, encoding: Char
 
         result.push(frame_builder);
     }
-    result
+    Some(result)
 }
 
 fn build_frames_static_with_dynamic_charset(
@@ -1654,5 +2309,161 @@ mod tests {
                 );
             }
         }
+    }
+    #[test]
+    fn seam_constrained_initial_allocation_supports_a_loop_edge() {
+        use crate::charmap::encoding::decode_char;
+
+        // 5 frames with 60 visible glyphs each: A -> X1 -> X2 -> X3 -> C.
+        // 300 unique glyphs force the dynamic `initial` strategy. The loop
+        // edge is S5 (C) -> S1 (A), whose screen glyph union is only 120
+        // glyphs. Give A the numerically highest patterns so Belady's
+        // tie-break evicts A before X1 while frame 4 loads the tail of X3.
+        let mut glyphs = (1..=400_u16).map(decode_char).collect::<Vec<_>>();
+        glyphs.sort_unstable();
+        let a = glyphs[glyphs.len() - 60..].to_vec();
+        let x1 = glyphs[glyphs.len() - 120..glyphs.len() - 60].to_vec();
+        let x2 = glyphs[glyphs.len() - 180..glyphs.len() - 120].to_vec();
+        let x3 = glyphs[glyphs.len() - 240..glyphs.len() - 180].to_vec();
+        let c = glyphs[glyphs.len() - 300..glyphs.len() - 240].to_vec();
+
+        let mut images = ImageSequence::<BitCharImage>::new();
+        for set in [&a, &x1, &x2, &x3, &c] {
+            let mut image = BitCharImage::new(40, 25);
+            for (offset, cell) in image.chars.iter_mut().enumerate() {
+                *cell = set[offset % set.len()];
+            }
+            images.push(image);
+        }
+
+        let usage = ResourceUsage {
+            plays: vec![PlaybackRange { offset: 0, count: 5 }],
+            transitions: vec![PlaybackTransition {
+                from_frame: 5,
+                target_offset: 0,
+            }],
+        };
+        let encoding = CharEncoding::TwoByTwo;
+
+        // The unconstrained allocation reloads C into A's evicted slots, so
+        // the loop seam touches both the source and target visible slots.
+        let unconstrained = CandidateFrames::unevaluated(build_frames_initial(&images, encoding));
+        let states = candidate_states(&unconstrained).unwrap();
+        let native_bytes = unconstrained
+            .frames
+            .iter()
+            .map(|frame| command_bytes(&frame.commands))
+            .collect::<Vec<_>>();
+        assert!(
+            transition_cost_estimate(&states, &native_bytes, encoding, &usage).is_none(),
+            "test setup must make the unconstrained loop seam unsafe"
+        );
+
+        // The seam-aware candidate keeps every C slot stable between S1 and
+        // S5, so a charset-then-screen bridge can loop back to frame 1.
+        let candidates = Strategy::Initial.build_frame_candidates(&images, encoding, &usage, &[]);
+        let supported = candidates.iter().find_map(|candidate| {
+            let states = candidate_states(candidate)?;
+            let native_bytes = candidate
+                .frames
+                .iter()
+                .map(|frame| command_bytes(&frame.commands))
+                .collect::<Vec<_>>();
+            transition_cost_estimate(&states, &native_bytes, encoding, &usage).map(|cost| (states, cost))
+        });
+        let (states, cost) = supported.expect("seam-aware candidate must make the loop bridgeable");
+        assert!(cost > 0);
+        let last = &states[5];
+        let first_output = &states[1];
+        assert!(
+            crate::encoder::transition::build_bridge_with_encoding(last, first_output, encoding).is_some(),
+            "loop seam must render frame 1 without absolute fallback"
+        );
+    }
+
+    #[test]
+    fn external_transition_constraint_keeps_source_screen_bridgeable() {
+        let path = temp_dir("external-seam");
+        for frame in [1usize, 2usize] {
+            write_test_png(&path.join(format!("{frame:04}.png")), 320, 200, |x, y| {
+                if (x / 8 + y / 8 + frame) % 2 == 0 {
+                    SRGB::from_rgb(255, 255, 255)
+                } else {
+                    SRGB::from_rgb(0, 0, 0)
+                }
+            });
+        }
+        let resource = RenderResource::from_path(&path).unwrap();
+        let unconstrained =
+            encode_render_resource(&resource, ResourceMode::BlackWhite, &ResourceUsage::default()).unwrap();
+        let unconstrained_states = evaluate_records(
+            &unconstrained
+                .frames
+                .frames
+                .iter()
+                .map(FrameBuilder::frame_record_bytes)
+                .collect::<Vec<_>>(),
+        )
+        .unwrap();
+        let target = FrameState::from_state(&unconstrained_states[1]);
+        let used = target.screen.iter().copied().collect::<BTreeSet<_>>();
+        let other_slot = *used
+            .iter()
+            .find(|slot| **slot != 0)
+            .expect("frame 1 must use more than one glyph slot");
+        let glyph_at_other = target.charset[other_slot as usize];
+        let glyph_at_zero = target.charset[0];
+        assert_ne!(glyph_at_other, glyph_at_zero);
+
+        let mut source = target.clone();
+        source.charset[0] = glyph_at_other;
+        source.charset[other_slot as usize] = glyph_at_zero;
+        source.screen = [0; 1000];
+        assert!(
+            build_bridge_with_encoding(&source, &target, unconstrained.frames.char_encoding).is_none(),
+            "test setup must make the unconstrained target unreachable from the source"
+        );
+
+        let constrained = encode_render_resource_with_predecessors(
+            &resource,
+            ResourceMode::BlackWhite,
+            &ResourceUsage::default(),
+            &[ExternalTransition {
+                target_offset: 0,
+                from: source.clone(),
+            }],
+        )
+        .unwrap();
+        let states = evaluate_records(
+            &constrained
+                .frames
+                .frames
+                .iter()
+                .map(FrameBuilder::frame_record_bytes)
+                .collect::<Vec<_>>(),
+        )
+        .unwrap();
+        let state1 = FrameState::from_state(&states[1]);
+        let bridge = build_bridge_with_encoding(&source, &state1, constrained.frames.char_encoding)
+            .expect("constrained target output must be reachable from the predecessor");
+        let rendered = |state: &FrameState| {
+            state
+                .screen
+                .iter()
+                .map(|slot| state.charset[*slot as usize])
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(rendered(&state1), rendered(&target));
+
+        let mut record = FrameBuilder::default();
+        record.extend(&bridge.commands);
+        let applied = crate::evaluator::evaluate_records_from(
+            crate::evaluator::state::State::from_frame_state(&source),
+            &[record.frame_record_bytes()],
+        )
+        .unwrap();
+        assert_eq!(FrameState::from_state(&applied[0]), state1);
+
+        fs::remove_dir_all(path).unwrap();
     }
 }

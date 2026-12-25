@@ -31,11 +31,7 @@ fn build_dev_disk() -> Result<(), IntroError> {
         .drive_ready_refreshes(20)
         .allow_absolute_entry(true)
         .resource(Resource::Loading, "resources/render/loading/", ResourceMode::BlackWhite)
-        .resource(
-            Resource::Act1,
-            "resources/render/002/",
-            ResourceMode::Multicolor(palette_1),
-        )
+        .resource(Resource::Act1, "resources/render/001/", ResourceMode::BlackWhite)
         .resource(
             Resource::Act2,
             "resources/render/002/",
@@ -110,5 +106,5 @@ fn build_dev_disk_office() -> Result<(), IntroError> {
 }
 
 fn main() -> Result<(), IntroError> {
-    build_dev_disk_office()
+    build_dev_disk()
 }

@@ -48,6 +48,13 @@ pub fn build_bridge(from: &FrameState, to: &FrameState) -> Option<Bridge> {
     build_bridge_with_encoding(from, to, CharEncoding::TwoByTwo)
 }
 
+/// True when at least one command order can change `from` into `to` without
+/// exposing a changed glyph slot on the visible screen.
+pub fn bridge_is_safe(from: &FrameState, to: &FrameState) -> bool {
+    let changed = changed_slots(&from.charset, &to.charset);
+    changed.is_disjoint(&used_slots(&from.screen)) || changed.is_disjoint(&used_slots(&to.screen))
+}
+
 /// Like [`build_bridge`], but emits charset updates using `encoding`.
 pub fn build_bridge_with_encoding(from: &FrameState, to: &FrameState, encoding: CharEncoding) -> Option<Bridge> {
     let changed = changed_slots(&from.charset, &to.charset);
