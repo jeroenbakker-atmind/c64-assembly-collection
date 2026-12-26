@@ -74,8 +74,8 @@ impl NewsprintThickness {
 ///
 /// This follows GIMP's newsprint line spot function: Rec. 601 luminance is
 /// compared with a threshold that is constant along each line and ordered
-/// across the line pitch. Only luminance is used, and pure lines are produced
-/// without halftone dots.
+/// outward from the center of the line pitch. Only luminance is used, and
+/// pure lines are produced without halftone dots.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct NewsprintText {
     pub rotation: NewsprintRotation,
@@ -88,16 +88,26 @@ impl NewsprintText {
     }
 
     fn threshold(&self, x: usize, y: usize) -> u8 {
-        let period = self.thickness.pixels() as isize;
+        let period = self.thickness.pixels();
         let coordinate = self.rotation.line_coordinate(x as isize, y as isize);
-        let phase = coordinate.rem_euclid(period) as u32;
+        let phase = coordinate.rem_euclid(period as isize) as usize;
+        let distance = |phase: usize| (2 * phase as isize - (period as isize - 1)).unsigned_abs();
+        let phase_distance = distance(phase);
+        // Order phases from the center of the pitch outward so a growing line
+        // extends to both sides. Ties keep the lower phase first.
+        let rank = (0..period)
+            .filter(|&other| {
+                let other_distance = distance(other);
+                other_distance < phase_distance || (other_distance == phase_distance && other < phase)
+            })
+            .count() as u32;
 
         // Put each phase at the center of its equal share of the luminance
         // range: for 2 px the transitions sit at 63 and 191, for 3 px at 42,
         // 127 and 212, and for 4 px at 31, 95, 159 and 223. Thresholds are
         // constant along a line, so tones change line thickness rather than
         // producing dots.
-        (((2 * phase + 1) * 255) / (2 * period as u32)) as u8
+        (((2 * rank + 1) * 255) / (2 * period as u32)) as u8
     }
 
     fn convert_320x200(&self, input: &dyn Image) -> BitCharImage {
@@ -223,7 +233,7 @@ mod tests {
             NewsprintText::new(NewsprintRotation::Deg0, NewsprintThickness::ThreePixels).convert(&uniform(150));
         for y in 0..24 {
             for x in [0, 123, 319] {
-                assert_eq!(is_set(&three_dark, x, y), y % 3 == 0, "3 px dark at ({x}, {y})");
+                assert_eq!(is_set(&three_dark, x, y), y % 3 == 1, "3 px dark at ({x}, {y})");
                 assert_eq!(is_set(&three_bright, x, y), y % 3 != 2, "3 px bright at ({x}, {y})");
             }
         }
@@ -234,8 +244,42 @@ mod tests {
             NewsprintText::new(NewsprintRotation::Deg0, NewsprintThickness::FourPixels).convert(&uniform(180));
         for y in 0..24 {
             for x in [0, 123, 319] {
-                assert_eq!(is_set(&four_dark, x, y), y % 4 < 2, "4 px dark at ({x}, {y})");
+                assert_eq!(
+                    is_set(&four_dark, x, y),
+                    y % 4 == 1 || y % 4 == 2,
+                    "4 px dark at ({x}, {y})"
+                );
                 assert_eq!(is_set(&four_bright, x, y), y % 4 < 3, "4 px bright at ({x}, {y})");
+            }
+        }
+    }
+
+    #[test]
+    fn line_phases_grow_from_the_center_outward() {
+        // 3 px pitch: center phase 1, then left phase 0, then right phase 2.
+        let three = |level| {
+            NewsprintText::new(NewsprintRotation::Deg0, NewsprintThickness::ThreePixels).convert(&uniform(level))
+        };
+        assert_eq!(is_set(&three(50), 0, 0), false);
+        assert_eq!(is_set(&three(50), 0, 1), true);
+        assert_eq!(is_set(&three(50), 0, 2), false);
+        assert_eq!(is_set(&three(140), 0, 0), true);
+        assert_eq!(is_set(&three(140), 0, 1), true);
+        assert_eq!(is_set(&three(140), 0, 2), false);
+
+        // 4 px pitch: center pair 1,2, then outer phases 0 and 3.
+        let four = |level| {
+            NewsprintText::new(NewsprintRotation::Deg0, NewsprintThickness::FourPixels).convert(&uniform(level))
+        };
+        for (level, expected) in [
+            (50, [false, true, false, false]),
+            (100, [false, true, true, false]),
+            (170, [true, true, true, false]),
+            (230, [true, true, true, true]),
+        ] {
+            let result = four(level);
+            for (phase, expected) in expected.into_iter().enumerate() {
+                assert_eq!(is_set(&result, 0, phase), expected, "4 px level {level} phase {phase}");
             }
         }
     }
@@ -310,17 +354,17 @@ mod tests {
             for x in 0..24 {
                 assert_eq!(
                     is_set(&diagonal_up, x, y),
-                    (x + y) % 3 == 0,
+                    (x + y) % 3 == 1,
                     "45 degree 3 px screen at ({x}, {y})"
                 );
                 assert_eq!(
                     is_set(&diagonal_down, x, y),
-                    (x as isize - y as isize).rem_euclid(3) == 0,
+                    (x as isize - y as isize).rem_euclid(3) == 1,
                     "135 degree 3 px screen at ({x}, {y})"
                 );
             }
         }
-        assert_ne!(is_set(&diagonal_up, 1, 2), is_set(&diagonal_down, 1, 2));
+        assert_ne!(is_set(&diagonal_up, 0, 1), is_set(&diagonal_down, 0, 1));
     }
 
     #[test]
