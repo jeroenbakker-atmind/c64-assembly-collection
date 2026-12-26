@@ -9,6 +9,8 @@ pub struct State {
     pub palette: Option<[Color; 4]>,
     /// Current border colour, if the stream wrote one.
     pub border: Option<Color>,
+    /// Active VIC-II text-mode colours used when rendering debug images.
+    pub active_palette: ActivePalette,
 }
 
 impl State {
@@ -19,6 +21,73 @@ impl State {
     }
     pub fn reset(&mut self) {
         self.charset.reset();
+    }
+
+    /// Select single-colour text mode with the script's background and
+    /// foreground colours.
+    pub(crate) fn apply_single_palette(&mut self, background: Color, foreground: Color) {
+        self.palette = None;
+        self.border = Some(background);
+        self.active_palette = ActivePalette::Single { background, foreground };
+    }
+
+    /// Select multicolour text mode with the script's four-colour palette.
+    pub(crate) fn apply_multicolor_palette(&mut self, palette: [Color; 4]) {
+        self.palette = Some(palette);
+        self.border = Some(palette[0]);
+        self.active_palette = ActivePalette::Multicolor(palette);
+    }
+}
+
+/// Text-mode colour mapping used to render a [`State`] as an image.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ActivePalette {
+    /// One bit per screen pixel: clear is the background and set is the
+    /// foreground tested from colour RAM.
+    Single { background: Color, foreground: Color },
+    /// Two bits per screen pixel, each pair spanning two physical pixels:
+    /// background, colour 1, colour 2 and foreground.
+    Multicolor([Color; 4]),
+}
+
+impl Default for ActivePalette {
+    fn default() -> Self {
+        Self::Single {
+            background: Color::Black,
+            foreground: Color::White,
+        }
+    }
+}
+
+impl ActivePalette {
+    fn background(self) -> Color {
+        match self {
+            Self::Single { background, .. } => background,
+            Self::Multicolor(colors) => colors[0],
+        }
+    }
+
+    fn glyph_pixel(self, glyph: u64, x: usize, y: usize) -> SRGB {
+        debug_assert!(x < 8 && y < 8);
+        match self {
+            Self::Single { background, foreground } => {
+                let bit_mask = 1_u64 << ((7 - x) + (7 - y) * 8);
+                if glyph & bit_mask != 0 {
+                    SRGB::from(foreground)
+                } else {
+                    SRGB::from(background)
+                }
+            }
+            Self::Multicolor(colors) => {
+                // Multicolour characters store four double-width pixels per
+                // row, most significant pair first. Both physical pixels of a
+                // pair therefore read the same two glyph bits.
+                let pair_x = x / 2;
+                let shift = (7 - y) * 8 + (6 - pair_x * 2);
+                let color_index = ((glyph >> shift) & 0b11) as usize;
+                SRGB::from(colors[color_index])
+            }
+        }
     }
 }
 
@@ -59,6 +128,15 @@ impl State {
     pub fn from_frame_state(frame: &FrameState) -> Self {
         let mut charset = CharSet::default();
         charset.chars = frame.charset;
+        // Legacy frame streams only used the first two `SET_PALETTE4` entries:
+        // background and foreground for single-colour text mode.
+        let active_palette = frame
+            .palette
+            .map(|palette| ActivePalette::Single {
+                background: palette[0],
+                foreground: palette[1],
+            })
+            .unwrap_or_default();
         Self {
             charset,
             text_screen: TextScreen {
@@ -66,6 +144,7 @@ impl State {
             },
             palette: frame.palette,
             border: frame.border,
+            active_palette,
         }
     }
 }
@@ -132,37 +211,29 @@ impl Image for State {
     }
 
     fn get_pixel_color(&self, x: usize, y: usize) -> c64_colors::colors::SRGB {
-        let mut result = SRGB::from(Color::Black);
+        let mut result = SRGB::from(self.active_palette.background());
         if (0..320).contains(&x) && (0..200).contains(&y) {
-            result = self.text_screen.get_pixel_color(x, y, &self.charset);
+            result = self
+                .text_screen
+                .get_pixel_color(x, y, &self.charset, self.active_palette);
         }
         if (320..(320 + 128 + 15 + 15)).contains(&x) && (0..(128 + 15 + 15)).contains(&y) {
-            result = self.charset.get_pixel_color(x - 320, y);
+            result = self.charset.get_pixel_color(x - 320, y, self.active_palette);
         }
         result
     }
 }
 
 impl TextScreen {
-    fn get_pixel_color(&self, x: usize, y: usize, char_map: &CharSet) -> SRGB {
+    fn get_pixel_color(&self, x: usize, y: usize, char_map: &CharSet, palette: ActivePalette) -> SRGB {
         let index = (x / 8) + (y / 8) * 40;
         let charcode = self.screen_chars[index];
-        let charmap_x = (charcode as usize % 16) * 10 + (x % 8) + 1;
-        let charmap_y = (charcode as usize / 16) * 10 + (y % 8) + 1;
-        char_map.get_pixel_color(charmap_x, charmap_y)
+        palette.glyph_pixel(char_map.glyph(charcode), x % 8, y % 8)
     }
 }
 
-impl Image for CharSet {
-    fn width(&self) -> usize {
-        128 + 15 + 15
-    }
-
-    fn height(&self) -> usize {
-        128 + 15 + 15
-    }
-
-    fn get_pixel_color(&self, x: usize, y: usize) -> c64_colors::colors::SRGB {
+impl CharSet {
+    fn get_pixel_color(&self, x: usize, y: usize, palette: ActivePalette) -> SRGB {
         let char_code = x / 10 + (y / 10) * 16;
         let char_bits = self.chars[char_code];
         let char_x = x % 10;
@@ -177,13 +248,103 @@ impl Image for CharSet {
             }
             return result;
         }
-        let char_x = char_x - 1;
-        let char_y = char_y - 1;
-        let bit_mask = 1_u64 << ((7 - char_x) + (7 - char_y) * 8);
-        if char_bits & bit_mask != 0 {
-            SRGB::from(Color::White)
-        } else {
-            SRGB::from(Color::Black)
+        palette.glyph_pixel(char_bits, char_x - 1, char_y - 1)
+    }
+}
+
+impl Image for CharSet {
+    fn width(&self) -> usize {
+        128 + 15 + 15
+    }
+
+    fn height(&self) -> usize {
+        128 + 15 + 15
+    }
+
+    fn get_pixel_color(&self, x: usize, y: usize) -> c64_colors::colors::SRGB {
+        self.get_pixel_color(x, y, ActivePalette::default())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn state_with_glyph(glyph: u64) -> State {
+        let mut state = State::default();
+        state.charset.update_char(0x20, glyph);
+        state.charset.mark_used(0x20);
+        state.text_screen.screen_chars = [0x20; 1000];
+        state
+    }
+
+    fn rgb(color: Color) -> (u8, u8, u8) {
+        let color = SRGB::from(color);
+        (color.r, color.g, color.b)
+    }
+
+    fn pixel(state: &State, x: usize, y: usize) -> (u8, u8, u8) {
+        let color = state.get_pixel_color(x, y);
+        (color.r, color.g, color.b)
+    }
+
+    #[test]
+    fn default_state_renders_white_on_black() {
+        let state = state_with_glyph(0x8000_0000_0000_0000);
+        assert_eq!(pixel(&state, 0, 0), rgb(Color::White));
+        assert_eq!(pixel(&state, 1, 0), rgb(Color::Black));
+        // The same bit pattern appears in the charset panel for slot $20.
+        assert_eq!(pixel(&state, 321, 21), rgb(Color::White));
+        assert_eq!(pixel(&state, 322, 21), rgb(Color::Black));
+    }
+
+    #[test]
+    fn single_colour_palette_colours_screen_and_charset_panel() {
+        let mut state = state_with_glyph(0x8000_0000_0000_0000);
+        state.apply_single_palette(Color::Blue, Color::Yellow);
+
+        assert_eq!(pixel(&state, 0, 0), rgb(Color::Yellow));
+        assert_eq!(pixel(&state, 1, 0), rgb(Color::Blue));
+        assert_eq!(pixel(&state, 321, 21), rgb(Color::Yellow));
+        assert_eq!(pixel(&state, 322, 21), rgb(Color::Blue));
+        // Unused canvas area follows the active background too.
+        assert_eq!(pixel(&state, 500, 100), rgb(Color::Blue));
+    }
+
+    #[test]
+    fn multicolour_palette_maps_two_bit_pairs_to_four_colours() {
+        // Each row has four double-width pixels: 00, 01, 10, 11.
+        let mut state = state_with_glyph(0x1B1B_1B1B_1B1B_1B1B);
+        let palette = [Color::Black, Color::Red, Color::Green, Color::Blue];
+        state.apply_multicolor_palette(palette);
+
+        let expected = [
+            Color::Black,
+            Color::Black,
+            Color::Red,
+            Color::Red,
+            Color::Green,
+            Color::Green,
+            Color::Blue,
+            Color::Blue,
+        ];
+        for (x, color) in expected.iter().enumerate() {
+            assert_eq!(
+                pixel(&state, x, 0),
+                rgb(*color),
+                "screen pixel {x} has the wrong multicolour palette entry"
+            );
+        }
+        assert_eq!(pixel(&state, 0, 7), rgb(Color::Black));
+        assert_eq!(pixel(&state, 6, 7), rgb(Color::Blue));
+
+        // Panel slot $20 repeats the same glyph with the same pairs.
+        for (offset, color) in expected.iter().enumerate() {
+            assert_eq!(
+                pixel(&state, 321 + offset, 21),
+                rgb(*color),
+                "charset panel pixel {offset} has the wrong multicolour palette entry"
+            );
         }
     }
 }

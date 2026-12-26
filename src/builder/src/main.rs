@@ -2,7 +2,7 @@ use std::{fmt, path::Path};
 
 use c64_colors::palette::Palette4;
 use c64_colors::{colors::Color, palette};
-use c64_encoder::intro::{Condition, Intro, IntroError, ResourceMode};
+use c64_encoder::intro::{Condition, Intro, IntroError, NewsprintThickness, ResourceMode};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 enum Resource {
@@ -30,17 +30,22 @@ fn build_dev_disk() -> Result<(), IntroError> {
     Intro::new("intro_main")
         .drive_ready_refreshes(20)
         .allow_absolute_entry(true)
+        .enable_debug()
+        .debug_export("resources/debug/intro/")
         .resource(Resource::Loading, "resources/render/loading/", ResourceMode::BlackWhite)
         .resource(Resource::Act1, "resources/render/001/", ResourceMode::BlackWhite)
         .resource(
             Resource::Act2,
             "resources/render/002/",
-            ResourceMode::MulticolorBayer2x2(palette_1),
+            ResourceMode::MulticolorBayer4x4(palette_1),
         )
         .resource(
             Resource::Act3,
-            "resources/render/002/",
-            ResourceMode::MulticolorBayer4x4(palette_1),
+            "resources/render/003/",
+            ResourceMode::BlackWhiteNewsprint(
+                c64_encoder::intro::NewsprintRotation::Deg90,
+                NewsprintThickness::TwoPixels,
+            ),
         )
         .script(|script| {
             // Loading and Act 1 are black and white single-colour text.
@@ -52,16 +57,18 @@ fn build_dev_disk() -> Result<(), IntroError> {
             script.repeat_until(Condition::LoadComplete, |body| {
                 body.play(Resource::Loading);
             });
-            script.palette_multicolor(palette_1);
-            script.load(Resource::Act2);
-            script.repeat_until(Condition::LoadComplete, |body| {
-                body.play(Resource::Act1);
-            });
-            script.load(Resource::Act3);
-            script.repeat_until(Condition::LoadComplete, |body| {
-                body.play(Resource::Act2);
-            });
-            script.play(Resource::Act3);
+            script
+                .load(Resource::Act2)
+                .repeat_until(Condition::LoadComplete, |body| {
+                    body.play(Resource::Act1);
+                });
+            script
+                .load(Resource::Act3)
+                .palette_multicolor(palette_1)
+                .repeat_until(Condition::LoadComplete, |body| {
+                    body.play(Resource::Act2);
+                });
+            script.palette(Color::Black, Color::White).play(Resource::Act3);
             Ok(())
         })?
         .write_disk(Path::new("development.D64"), "development", b"FYR", "intro")

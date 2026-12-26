@@ -27,12 +27,14 @@ use crate::{
         state::{FrameState, TextScreen},
     },
 };
+pub use c64::image_converter::{NewsprintRotation, NewsprintThickness};
 use c64::{
     image_container::{
         bit_char::{BitCharImage, BitEncodedChar},
         image_sequence::ImageSequence,
+        Image,
     },
-    image_converter::{DitheredText, DitheringMode, ImageConverter, MulticolorText},
+    image_converter::{DitheredText, DitheringMode, ImageConverter, MulticolorText, NewsprintText},
     image_io::read_png::try_read_png,
 };
 use c64_colors::palette::Palette4;
@@ -46,6 +48,10 @@ pub enum ResourceMode {
     BlackWhiteBayer2x2,
     /// Single-colour text mode with 4x4 ordered dithering, applied per pixel.
     BlackWhiteBayer4x4,
+    /// Single-colour text mode with a rotated newsprint line screen, using
+    /// Rec. 601 luminance only. Accepts 320x200 or 160x100 frames; 160x100
+    /// frames are box-filter rescaled to 320x200.
+    BlackWhiteNewsprint(NewsprintRotation, NewsprintThickness),
     /// Multicolour text mode quantized against `palette`, with no dithering.
     Multicolor(Palette4),
     /// Multicolour text mode with 2x2 ordered dithering against `palette`.
@@ -62,36 +68,55 @@ impl ResourceMode {
         )
     }
 
-    /// The playback colours a multicolour mode quantizes against, or `None`
-    /// for the single-colour modes.
-    fn palette(self) -> Option<Palette4> {
+    /// The single frame resolution this mode requires, or `None` for modes
+    /// that accept either 320x200 or 160x100 inputs.
+    fn required_frame_size(self) -> Option<(usize, usize)> {
         match self {
-            ResourceMode::Multicolor(palette)
-            | ResourceMode::MulticolorBayer2x2(palette)
-            | ResourceMode::MulticolorBayer4x4(palette) => Some(palette),
-            ResourceMode::BlackWhite | ResourceMode::BlackWhiteBayer2x2 | ResourceMode::BlackWhiteBayer4x4 => None,
+            ResourceMode::Multicolor(_) | ResourceMode::MulticolorBayer2x2(_) | ResourceMode::MulticolorBayer4x4(_) => {
+                Some((160, 100))
+            }
+            ResourceMode::BlackWhite
+            | ResourceMode::BlackWhiteBayer2x2
+            | ResourceMode::BlackWhiteBayer4x4
+            | ResourceMode::BlackWhiteNewsprint(..) => None,
         }
     }
 
-    fn dithering(self) -> DitheringMode {
+    fn convert_frame(self, image: &dyn Image) -> BitCharImage {
         match self {
-            ResourceMode::BlackWhite | ResourceMode::Multicolor(_) => DitheringMode::None,
-            ResourceMode::BlackWhiteBayer2x2 | ResourceMode::MulticolorBayer2x2(_) => DitheringMode::Bayer2x2,
-            ResourceMode::BlackWhiteBayer4x4 | ResourceMode::MulticolorBayer4x4(_) => DitheringMode::Bayer4x4,
+            ResourceMode::BlackWhite => DitheredText::new(DitheringMode::None).convert(image),
+            ResourceMode::BlackWhiteBayer2x2 => DitheredText::new(DitheringMode::Bayer2x2).convert(image),
+            ResourceMode::BlackWhiteBayer4x4 => DitheredText::new(DitheringMode::Bayer4x4).convert(image),
+            ResourceMode::BlackWhiteNewsprint(rotation, thickness) => {
+                NewsprintText::new(rotation, thickness).convert(image)
+            }
+            ResourceMode::Multicolor(palette) => MulticolorText::new(DitheringMode::None, palette).convert(image),
+            ResourceMode::MulticolorBayer2x2(palette) => {
+                MulticolorText::new(DitheringMode::Bayer2x2, palette).convert(image)
+            }
+            ResourceMode::MulticolorBayer4x4(palette) => {
+                MulticolorText::new(DitheringMode::Bayer4x4, palette).convert(image)
+            }
         }
     }
 }
 
 impl fmt::Display for ResourceMode {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(match self {
-            ResourceMode::BlackWhite => "black-and-white",
-            ResourceMode::BlackWhiteBayer2x2 => "black-and-white Bayer 2x2",
-            ResourceMode::BlackWhiteBayer4x4 => "black-and-white Bayer 4x4",
-            ResourceMode::Multicolor(_) => "multicolour",
-            ResourceMode::MulticolorBayer2x2(_) => "multicolour Bayer 2x2",
-            ResourceMode::MulticolorBayer4x4(_) => "multicolour Bayer 4x4",
-        })
+        match self {
+            ResourceMode::BlackWhite => f.write_str("black-and-white"),
+            ResourceMode::BlackWhiteBayer2x2 => f.write_str("black-and-white Bayer 2x2"),
+            ResourceMode::BlackWhiteBayer4x4 => f.write_str("black-and-white Bayer 4x4"),
+            ResourceMode::BlackWhiteNewsprint(rotation, thickness) => write!(
+                f,
+                "black-and-white newsprint {}° lines {}px",
+                rotation.degrees(),
+                thickness.pixels()
+            ),
+            ResourceMode::Multicolor(_) => f.write_str("multicolour"),
+            ResourceMode::MulticolorBayer2x2(_) => f.write_str("multicolour Bayer 2x2"),
+            ResourceMode::MulticolorBayer4x4(_) => f.write_str("multicolour Bayer 4x4"),
+        }
     }
 }
 
@@ -316,11 +341,18 @@ impl fmt::Display for RenderResourceError {
                 width,
                 height,
                 mode,
-            } => write!(
-                f,
-                "frame {} is {width}x{height}; {mode} requires 160x100 images",
-                path.display()
-            ),
+            } => match mode.required_frame_size() {
+                Some((required_width, required_height)) => write!(
+                    f,
+                    "frame {} is {width}x{height}; {mode} requires {required_width}x{required_height} images",
+                    path.display()
+                ),
+                None => write!(
+                    f,
+                    "frame {} is {width}x{height}; {mode} does not support this resolution",
+                    path.display()
+                ),
+            },
             RenderResourceError::MixedResolution {
                 path,
                 image_number,
@@ -411,8 +443,8 @@ pub fn encode_render_resource_with_predecessors(
         } else {
             base_size = Some(size);
         }
-        if mode.is_multicolor() {
-            if (image.width, image.height) != (160, 100) {
+        if let Some(required) = mode.required_frame_size() {
+            if size != required {
                 return Err(RenderResourceError::InvalidFrameSizeForMode {
                     path: frame_path.clone(),
                     width: image.width,
@@ -420,18 +452,14 @@ pub fn encode_render_resource_with_predecessors(
                     mode,
                 });
             }
-        } else if !matches!((image.width, image.height), (320, 200) | (160, 100)) {
+        } else if !matches!(size, (320, 200) | (160, 100)) {
             return Err(RenderResourceError::InvalidFrameSize {
                 path: frame_path.clone(),
                 width: image.width,
                 height: image.height,
             });
         }
-        let converted = if let Some(palette) = mode.palette() {
-            MulticolorText::new(mode.dithering(), palette).convert(&image)
-        } else {
-            DitheredText::new(mode.dithering()).convert(&image)
-        };
+        let converted = mode.convert_frame(&image);
         images.push(converted);
     }
 
@@ -2001,10 +2029,10 @@ mod tests {
             .collect::<Vec<_>>();
 
         let palette = greyscale();
-        for mode in [
-            ResourceMode::Multicolor(palette),
-            ResourceMode::MulticolorBayer2x2(palette),
-            ResourceMode::MulticolorBayer4x4(palette),
+        for (mode, dithering) in [
+            (ResourceMode::Multicolor(palette), DitheringMode::None),
+            (ResourceMode::MulticolorBayer2x2(palette), DitheringMode::Bayer2x2),
+            (ResourceMode::MulticolorBayer4x4(palette), DitheringMode::Bayer4x4),
         ] {
             let encoded = encode_render_resource(&resource, mode, &ResourceUsage::default()).unwrap();
             assert_eq!(encoded.frames.char_encoding, CharEncoding::OneByTwo);
@@ -2030,7 +2058,7 @@ mod tests {
 
             let expected = source_images
                 .iter()
-                .map(|image| MulticolorText::new(mode.dithering(), palette).convert(image))
+                .map(|image| MulticolorText::new(dithering, palette).convert(image))
                 .collect::<Vec<_>>();
             let bytes = encoded.frames.build();
             let states = crate::evaluator::evaluate(&bytes);
@@ -2071,7 +2099,10 @@ mod tests {
             .map(|path| crate::render_resource::try_read_png(path).unwrap())
             .collect::<Vec<_>>();
 
-        for mode in [ResourceMode::BlackWhiteBayer2x2, ResourceMode::BlackWhiteBayer4x4] {
+        for (mode, dithering) in [
+            (ResourceMode::BlackWhiteBayer2x2, DitheringMode::Bayer2x2),
+            (ResourceMode::BlackWhiteBayer4x4, DitheringMode::Bayer4x4),
+        ] {
             let encoded = encode_render_resource(&resource, mode, &ResourceUsage::default()).unwrap();
             // Per-pixel dithering fits neither block compression, so the
             // generalized selection must pick the raw encoding.
@@ -2102,7 +2133,7 @@ mod tests {
             // The evaluator must reconstruct every per-pixel dithered glyph.
             let expected = source_images
                 .iter()
-                .map(|image| DitheredText::new(mode.dithering()).convert(image))
+                .map(|image| DitheredText::new(dithering).convert(image))
                 .collect::<Vec<_>>();
             let bytes = encoded.frames.build();
             let states = crate::evaluator::evaluate(&bytes);
@@ -2179,6 +2210,111 @@ mod tests {
         )
         .unwrap();
         assert_eq!(encoded.frames.frames.len(), 1);
+
+        fs::remove_dir_all(path).unwrap();
+    }
+
+    #[test]
+    fn newsprint_accepts_upscaled_160x100_and_rejects_other_sizes() {
+        let path = temp_dir("newsprint-size");
+        let mode = ResourceMode::BlackWhiteNewsprint(NewsprintRotation::Deg45, NewsprintThickness::FourPixels);
+
+        write_test_png(&path.join("0001.png"), 160, 100, |x, y| {
+            let level = if x == 3 && y == 4 { 255 } else { 0 };
+            SRGB::from_rgb(level, level, level)
+        });
+        let resource = RenderResource::from_path(&path).unwrap();
+        let encoded = encode_render_resource(&resource, mode, &ResourceUsage::default()).unwrap();
+        assert_eq!(encoded.frames.frames.len(), 1);
+
+        write_test_png(&path.join("0001.png"), 320, 100, |_, _| SRGB::from_rgb(128, 128, 128));
+        let resource = RenderResource::from_path(&path).unwrap();
+        let error = encode_render_resource(&resource, mode, &ResourceUsage::default()).unwrap_err();
+        match error {
+            RenderResourceError::InvalidFrameSize {
+                path: frame_path,
+                width,
+                height,
+            } => {
+                assert_eq!(frame_path, path.join("0001.png"));
+                assert_eq!((width, height), (320, 100));
+            }
+            other => panic!("unexpected error: {other}"),
+        }
+
+        write_test_png(&path.join("0001.png"), 320, 200, |_, _| SRGB::from_rgb(128, 128, 128));
+        let resource = RenderResource::from_path(&path).unwrap();
+        let encoded = encode_render_resource(&resource, mode, &ResourceUsage::default()).unwrap();
+        assert_eq!(encoded.frames.frames.len(), 1);
+
+        fs::remove_dir_all(path).unwrap();
+    }
+
+    #[test]
+    fn newsprint_resources_encode_with_1x1_commands_and_round_trip() {
+        use crate::command::Command;
+
+        let path = temp_dir("newsprint-roundtrip");
+        for frame in [1usize, 2usize] {
+            write_test_png(&path.join(format!("{frame:04}.png")), 320, 200, |x, y| {
+                let level = if frame == 2 && x < 64 && y < 64 { 180 } else { 100 };
+                SRGB::from_rgb(level, level, level)
+            });
+        }
+        let resource = RenderResource::from_path(&path).unwrap();
+        let source_images = resource
+            .frame_paths
+            .iter()
+            .map(|path| crate::render_resource::try_read_png(path).unwrap())
+            .collect::<Vec<_>>();
+
+        let rotation = NewsprintRotation::Deg45;
+        let thickness = NewsprintThickness::ThreePixels;
+        let mode = ResourceMode::BlackWhiteNewsprint(rotation, thickness);
+        let encoded = encode_render_resource(&resource, mode, &ResourceUsage::default()).unwrap();
+
+        // Line screens vary per pixel and do not survive block/row
+        // duplication, so the raw 1x1 glyph encoding must be selected.
+        assert_eq!(encoded.frames.char_encoding, CharEncoding::OneByOne);
+        let mut saw_1x1 = false;
+        for frame in &encoded.frames.frames {
+            for command in &frame.commands {
+                assert!(
+                    !matches!(
+                        command,
+                        Command::UpdateCharsU16Encoded(_)
+                            | Command::UpdateCharsRangedU16Encoded(_)
+                            | Command::UpdateChars1x2Encoded(_)
+                            | Command::UpdateCharsRanged1x2Encoded(_)
+                    ),
+                    "{mode} emitted a compressed charset command for newsprint"
+                );
+                if matches!(
+                    command,
+                    Command::UpdateChars1x1Encoded(_) | Command::UpdateCharsRanged1x1Encoded(_)
+                ) {
+                    saw_1x1 = true;
+                }
+            }
+        }
+        assert!(saw_1x1, "{mode} did not emit a 1x1 charset command");
+
+        let expected = source_images
+            .iter()
+            .map(|image| NewsprintText::new(rotation, thickness).convert(image))
+            .collect::<Vec<_>>();
+        let bytes = encoded.frames.build();
+        let states = crate::evaluator::evaluate(&bytes);
+        assert_eq!(states.len(), expected.len() + 1);
+        let last = states.last().unwrap();
+        for (offset, expected_glyph) in expected[1].chars.iter().enumerate() {
+            let screen_char = last.text_screen.screen_chars[offset];
+            assert_eq!(
+                last.charset.glyph(screen_char),
+                *expected_glyph,
+                "{mode} lost newsprint glyph at cell {offset}"
+            );
+        }
 
         fs::remove_dir_all(path).unwrap();
     }
@@ -2269,7 +2405,10 @@ mod tests {
         // distinct rows: neither block compression can represent them, and the
         // selection must fall back to the raw 1x1 encoding, which preserves the
         // Bayer pattern instead of flattening it into solid blocks.
-        for mode in [ResourceMode::BlackWhiteBayer2x2, ResourceMode::BlackWhiteBayer4x4] {
+        for (mode, dithering) in [
+            (ResourceMode::BlackWhiteBayer2x2, DitheringMode::Bayer2x2),
+            (ResourceMode::BlackWhiteBayer4x4, DitheringMode::Bayer4x4),
+        ] {
             let mut buffer = Vec::with_capacity(320 * 200);
             for y in 0..200 {
                 for x in 0..320 {
@@ -2282,7 +2421,7 @@ mod tests {
                 height: 200,
                 buffer,
             };
-            let dithered = DitheredText::new(mode.dithering()).convert(&image);
+            let dithered = DitheredText::new(dithering).convert(&image);
 
             // The gradient is not block-uniform: the 2x2 compression loses at
             // least one glyph, which is exactly why it must not be selected.

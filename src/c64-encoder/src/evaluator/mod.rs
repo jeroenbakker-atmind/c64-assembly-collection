@@ -1,11 +1,12 @@
 use std::fmt;
 
 use c64_colors::colors::Color;
-use state::State;
+use state::{ActivePalette, State};
 
 use crate::{
     charmap::encoding::{decode_char, decode_char_1x1, decode_char_1x2},
     command::{
+        goto::GotoFrame,
         update_screen_blocks::{try_decode_block_payload, BlockKind},
         update_screen_chars_rle::{
             RLE_MASK_AUTO_INCREMENT, RLE_MASK_BITS, RLE_MASK_SKIP_VALUES, RLE_MASK_UPDATE_VALUES,
@@ -156,13 +157,46 @@ fn decode_record(
     state: &mut State,
     options: EvalOptions,
 ) -> Result<(), EvalError> {
+    decode_record_inner(bytes, current_ptr, state, options, false).map(|_| ())
+}
+
+/// Decode one record during scripted playback, returning a final `GOTO` target
+/// when the record is a generated entry record.
+///
+/// Native records still reject `GOTO`; entry records are allowed to end with
+/// one. The caller follows the target resource and byte offset after the
+/// returned state has been displayed.
+pub fn decode_playback_record(
+    bytes: &[u8],
+    current_ptr: &mut usize,
+    state: &mut State,
+) -> Result<Option<GotoFrame>, EvalError> {
+    decode_record_inner(bytes, current_ptr, state, EvalOptions::default(), true)
+}
+
+fn decode_record_inner(
+    bytes: &[u8],
+    current_ptr: &mut usize,
+    state: &mut State,
+    options: EvalOptions,
+    allow_goto: bool,
+) -> Result<Option<GotoFrame>, EvalError> {
     let num_commands = read_u16(bytes, current_ptr)?;
     state.reset();
-    for _ in 0..num_commands {
-        decode_command(bytes, current_ptr, state, options)?;
+    let mut goto = None;
+    for command_index in 0..num_commands {
+        let at_last_command = command_index + 1 == num_commands;
+        decode_command(
+            bytes,
+            current_ptr,
+            state,
+            options,
+            allow_goto && at_last_command,
+            &mut goto,
+        )?;
     }
     state.mark_used();
-    Ok(())
+    Ok(goto)
 }
 
 fn decode_command(
@@ -170,6 +204,8 @@ fn decode_command(
     current_ptr: &mut usize,
     state: &mut State,
     _options: EvalOptions,
+    allow_goto: bool,
+    goto: &mut Option<GotoFrame>,
 ) -> Result<(), EvalError> {
     let command_type = read_u8(bytes, current_ptr)?;
     match command_type {
@@ -293,13 +329,26 @@ fn decode_command(
                 Color::from((color24 & 0xF0) >> 4),
             ];
             state.palette = Some(palette);
-            // The runtime writes palette[0] to both background and border.
+            // The runtime writes palette[0] to both background and border and
+            // copies palette[1] to colour RAM; this legacy command never set
+            // the VIC-II multicolour bit.
             state.border = Some(palette[0]);
+            state.active_palette = ActivePalette::Single {
+                background: palette[0],
+                foreground: palette[1],
+            };
         }
         SET_BORDER_COLOR => {
             state.border = Some(Color::from(read_u8(bytes, current_ptr)?));
         }
-        GOTO => return Err(EvalError::GotoInNativeFrame),
+        GOTO => {
+            if !allow_goto {
+                return Err(EvalError::GotoInNativeFrame);
+            }
+            let resource = read_u8(bytes, current_ptr)?;
+            let offset = read_u16(bytes, current_ptr)?;
+            *goto = Some(GotoFrame { resource, offset });
+        }
         opcode => {
             if let Some(kind) = BlockKind::from_opcode(opcode) {
                 try_decode_block_payload(kind, bytes, current_ptr, &mut state.text_screen.screen_chars)

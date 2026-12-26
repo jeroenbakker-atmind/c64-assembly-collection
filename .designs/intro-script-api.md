@@ -44,9 +44,27 @@ pub enum ResourceMode {
     BlackWhite,             // single-colour, cutoff at 127
     BlackWhiteBayer2x2,     // single-colour, 2x2 ordered dithering
     BlackWhiteBayer4x4,     // single-colour, 4x4 ordered dithering
+    BlackWhiteNewsprint(NewsprintRotation, NewsprintThickness), // single-colour, rotated 2/3/4 px newsprint line screen
     Multicolor(Palette4),             // multicolour text quantized against the playback palette
     MulticolorBayer2x2(Palette4),     // multicolour text, 2x2 ordered dithering against the palette
     MulticolorBayer4x4(Palette4),     // multicolour text, 4x4 ordered dithering against the palette
+}
+
+pub enum NewsprintRotation {
+    Deg0,
+    Deg45,
+    Deg90,
+    Deg135,
+    Deg180,
+    Deg225,
+    Deg270,
+    Deg315,
+}
+
+pub enum NewsprintThickness {
+    TwoPixels,
+    ThreePixels,
+    FourPixels,
 }
 ```
 
@@ -86,6 +104,10 @@ impl<K: ResourceKey> IntroBuilder<K> {
     // Optional DOS files besides the intro PRG. Defaults to none, matching the
     // current working-tree direction where extra PRGs were removed from package_dev.
     pub fn extra_prg(self, name: impl Into<String>, bytes: Vec<u8>) -> Self;
+
+    // Runtime engine debug instrumentation and optional playback PNG export.
+    pub fn enable_debug(self) -> Self;
+    pub fn debug_export(self, path: impl AsRef<Path>) -> Self;
 }
 
 impl<K: ResourceKey> IntroResources<K> {
@@ -199,9 +221,15 @@ fn main() -> Result<(), IntroError> {
 
 `repeat_until(LoadComplete, ...)` is a post-check loop: it always plays one complete pass before checking the load result, and every loop body is a complete pass. A load that finishes before the loop starts, or during a pass, therefore switches only at a pass boundary. The loop owns the final load-result check, including the abort path on error, so no second `wait_loaded()` is needed. The author sees only whole resources; the façade allocates consecutive frame slots and emits ordinary 6502 for the loop.
 
+### Script debug PNG export
+
+`.enable_debug()` keeps its existing role of selecting the runtime engine's trace instrumentation. Adding `.debug_export(directory)` requests a numbered PNG sequence of the script's displayed frames on disk; export is active only when `.enable_debug()` is also selected, so a release build can leave the path in place without producing debug artifacts. No PNG is written while the script is built: `write_disk(...)` creates the directory and writes `0000.png`, `0001.png`, … once the disk and build report have been produced. Any filesystem or encoder error is returned as `IntroError::Io`.
+
+Each exported frame is the evaluator `State` after the record's commands complete, rendered as the same `320×200` screen plus right-hand charset panel used by the frame encoder. Screen and charset glyph pixels use the active text palette: `palette(background, foreground)` renders single-colour bitmaps with that background/foreground pair, and `palette_multicolor(palette)` renders each double-width two-bit pixel pair as `palette[0..3]` (background, colour 1, colour 2, foreground). Before any palette step the debug image falls back to white on black; palette changes affect subsequent frames. The panel marks glyphs written by that frame in red, glyphs referenced by the visible screen in green, and glyphs that are both new and used in yellow; those status borders stay independent of the active palette. Playback follows the resolved script rather than replaying the authored body: palette steps update the current state before subsequent frames, and generated transition records are decoded through their bridge commands and final `GOTO`, so cross-resource entries and replays export the actual target frames. Counted loops expand exactly `count` times. A wait-condition loop (`repeat_until`, including `StreamPart` in the advanced API) has no build-time completion point and is expanded for two passes: one first pass (`prelude`) followed by one later pass (`body`).
+
 Build-time rules keep the script flat: `load`, `wait_loaded`, `palette`, and `palette_multicolor` are only legal at the top level, and repeats (`repeat_count`/`repeat_until`) must not be nested. A body may contain only playback and refresh steps. The façade returns `IntroError::InvalidScript` for violations, and the low-level emitter validator rejects the same shapes.
 
-Each `.resource(key, path, mode)` selects how that resource's frames are interpreted at build time. Input images are converted to greyscale with Rec. 601 luma when loaded. `BlackWhite` thresholds at 127; `BlackWhiteBayer2x2` and `BlackWhiteBayer4x4` use ordered Bayer dithering per 2x2 pixel block of the 320x200 output grid — the single-colour charset stores one bit per block, so the dither decision is made per block and all four of its pixels are set or left clear together. Single-colour modes accept 320x200 or 160x100 frames; 160x100 frames are box-rescaled to 320x200. `Multicolor`, `MulticolorBayer2x2`, and `MulticolorBayer4x4` carry a `Palette4` of the playback colours, require exactly 160x100 frames, and snap each pixel to the palette colour whose luminance is nearest; the Bayer threshold shifts that decision by up to half the luminance gap between the two neighbouring colours. Each source pixel becomes a 2x2 screen block, packed as four two-bit pixels per character row, and the dither is decided once per source pixel so the two raster rows of a block stay equal — the 1x2 charset encoding stores every other row and duplicates it. The mode enum controls only build-time encoding; `.palette(...)` and `.palette_multicolor(...)` control the runtime VIC-II mode explicitly, and `.play(...)` does not switch it automatically.
+Each `.resource(key, path, mode)` selects how that resource's frames are interpreted at build time. Input images are converted to greyscale with Rec. 601 luma when loaded. `BlackWhite` thresholds at 127; `BlackWhiteBayer2x2` and `BlackWhiteBayer4x4` use ordered Bayer dithering per 2x2 pixel block of the 320x200 output grid — the single-colour charset stores one bit per block, so the dither decision is made per block and all four of its pixels are set or left clear together. Single-colour modes accept 320x200 or 160x100 frames; 160x100 frames are box-rescaled to 320x200. `BlackWhiteNewsprint(rotation, thickness)` is a single-colour newsprint line screen using only luminance: pixels are compared against a threshold that is constant along lines rotated in 45° steps (`NewsprintRotation::Deg0` through `Deg315`; opposite angles share the same undirected lines) and ordered across a 2 px, 3 px, or 4 px line pitch (`NewsprintThickness::TwoPixels`, `ThreePixels`, or `FourPixels`), so brighter luminance widens the lines without introducing dots. `Multicolor`, `MulticolorBayer2x2`, and `MulticolorBayer4x4` carry a `Palette4` of the playback colours, require exactly 160x100 frames, and snap each pixel to the palette colour whose luminance is nearest; the Bayer threshold shifts that decision by up to half the luminance gap between the two neighbouring colours. Each source pixel becomes a 2x2 screen block, packed as four two-bit pixels per character row, and the dither is decided once per source pixel so the two raster rows of a block stay equal — the 1x2 charset encoding stores every other row and duplicates it. The mode enum controls only build-time encoding; `.palette(...)` and `.palette_multicolor(...)` control the runtime VIC-II mode explicitly, and `.play(...)` does not switch it automatically.
 
 Rendered frame resources contain only screen and charset updates; they no longer embed palette commands. The palette is a separate script element:
 
@@ -259,6 +287,7 @@ Loop placement stays in the same script closure. Counted and condition loops are
 - A test asserts that each registered act becomes one resource and one 7-byte resource-table row, even when its frames need several consecutive slots.
 - A test asserts the authored sequence uses `load`, `play`, and `repeat_until(LoadComplete, play)` rather than an opaque stream primitive.
 - Tests for unknown resource names, duplicate names, invalid script order, unbalanced load/wait, program-size limit, and disk write errors all return `IntroError` instead of panicking.
+- Debug-export tests verify deferred PNG writing during `write_disk`, the `320×200` screen plus new/used charset panel flags, active single-colour and multicolour palette rendering, generated entry `GOTO` playback, two-pass wait loops, counted-loop expansion, disabled-debug behavior, and `IntroError::Io` on export failures.
 - A compile test keeps the example file short: no `MasterPlanner`, `ResourceId`, `SequenceStep`, `ApplicationBuilder`, or `ProgramGenerator` imports.
 - A disk test verifies mastered ranges are written before DOS files and that `LOAD"INTRO",8,1` + `RUN` still works from `mk.sh`.
 - Full no-warp VICE proof through the real launcher path remains the final acceptance gate; do not push.

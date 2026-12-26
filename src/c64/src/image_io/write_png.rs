@@ -1,10 +1,19 @@
-use std::{fs::File, io::BufWriter, path::Path};
+use std::{
+    fs::File,
+    io::{self, BufWriter},
+    path::Path,
+};
 
 use crate::image_container::Image;
 
 pub fn write_png(output_path: &str, image: &dyn Image) {
-    let path = Path::new(output_path);
-    let file = File::create(path).unwrap();
+    try_write_png(output_path, image).unwrap();
+}
+
+/// Fallible PNG writer used by build-time debug exports.
+pub fn try_write_png(output_path: impl AsRef<Path>, image: &dyn Image) -> io::Result<()> {
+    let path = output_path.as_ref();
+    let file = File::create(path)?;
     let ref mut w = BufWriter::new(file);
     let mut encoder = png::Encoder::new(w, image.width() as u32, image.height() as u32); // Width is 2 pixels and height is 1.
     encoder.set_color(png::ColorType::Rgb);
@@ -19,7 +28,7 @@ pub fn write_png(output_path: &str, image: &dyn Image) {
         (0.15000, 0.06000),
     );
     encoder.set_source_chromaticities(source_chromaticities);
-    let mut writer = encoder.write_header().unwrap();
+    let mut writer = encoder.write_header()?;
     let mut data = Vec::<u8>::with_capacity(image.width() * image.height() * 3);
     for y in 0..image.height() {
         for x in 0..image.width() {
@@ -30,5 +39,7 @@ pub fn write_png(output_path: &str, image: &dyn Image) {
         }
     }
 
-    writer.write_image_data(&data).unwrap();
+    writer.write_image_data(&data)?;
+    writer.finish()?;
+    Ok(())
 }

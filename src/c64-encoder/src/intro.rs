@@ -10,7 +10,10 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use c64::create_disk::{initialize_disk, write_master_ranges, PackageDisk};
+use c64::{
+    create_disk::{initialize_disk, write_master_ranges, PackageDisk},
+    image_io::write_png::try_write_png,
+};
 use c64_assembler::{
     builder::{ApplicationBuilder, InstructionBuilder, ModuleBuilder},
     generator::{Generator, ProgramGenerator},
@@ -28,20 +31,23 @@ use crate::{
     build_report::render_build_report,
     builder::frame::FrameBuilder,
     command::modules::EngineBuilder,
-    evaluator::{evaluate_records, state::FrameState},
+    evaluator::{
+        decode_playback_record, evaluate_records,
+        state::{FrameState, State},
+    },
     render_resource::{
         encode_render_resource_with_predecessors, ExternalTransition, PlaybackRange, PlaybackTransition,
         RenderResource, RenderResourceError, ResourceUsage,
     },
     sequence::{
-        EmitError, MasterPlanner, MasterPlannerConfig, PlanError, ResourceId, ResourcePlan, ResourceReport, Sequence,
-        SequenceEmitter, SequenceStep,
+        EmitError, EntryMode, MasterPlanner, MasterPlannerConfig, PlanError, ResourceId, ResourcePlan, ResourceReport,
+        Sequence, SequenceEmitter, SequenceStep,
     },
 };
 
 use crate::builder::frames::EncodedFrames;
 
-pub use crate::render_resource::ResourceMode;
+pub use crate::render_resource::{NewsprintRotation, NewsprintThickness, ResourceMode};
 pub use crate::sequence::Condition;
 
 /// Refreshes waited after reset before the first disk command. A real 1541
@@ -419,6 +425,7 @@ pub struct IntroBuilder<K = &'static str> {
     planner_config: Option<MasterPlannerConfig>,
     extra_prgs: Vec<(String, Vec<u8>)>,
     debug: bool,
+    debug_export_path: Option<PathBuf>,
 }
 
 impl<K: ResourceKey> IntroBuilder<K> {
@@ -502,6 +509,18 @@ impl<K: ResourceKey> IntroBuilder<K> {
         self
     }
 
+    /// Write a numbered PNG sequence of the frames played by the script to
+    /// `path` during [`IntroBuild::write_disk`].
+    ///
+    /// Export is active only when debugging is also enabled with
+    /// [`Self::enable_debug`]. Each PNG renders the visible text screen and
+    /// the charset panel using the active single-colour or multicolour script
+    /// palette, including newly written and currently used glyphs.
+    pub fn debug_export(mut self, path: impl AsRef<Path>) -> Self {
+        self.debug_export_path = Some(path.as_ref().to_path_buf());
+        self
+    }
+
     pub fn script<F>(self, script: F) -> Result<IntroBuild, IntroError>
     where
         F: FnOnce(&mut IntroScript<K>) -> Result<(), IntroError>,
@@ -515,6 +534,7 @@ impl<K: ResourceKey> IntroBuilder<K> {
             planner_config,
             extra_prgs,
             debug,
+            debug_export_path,
         } = self;
 
         let mut planner = match planner_config {
@@ -688,6 +708,14 @@ impl<K: ResourceKey> IntroBuilder<K> {
         plan.allocate_slots(&sequence)?;
         plan.annotate_timing(&sequence);
 
+        let debug_export = match (debug, debug_export_path) {
+            (true, Some(directory)) => Some(DebugExport {
+                directory,
+                frames: DebugPlayback::new(&plan).expand(&sequence)?,
+            }),
+            _ => None,
+        };
+
         let application = build_application(&plan, &sequence, &entry_label, debug)?;
         application.validate()?;
         let prg = ProgramGenerator::default().generate(application)?;
@@ -709,6 +737,7 @@ impl<K: ResourceKey> IntroBuilder<K> {
             plan,
             sequence,
             extra_prgs,
+            debug_export,
         })
     }
 }
@@ -724,6 +753,7 @@ impl Intro {
             planner_config: None,
             extra_prgs: Vec::new(),
             debug: false,
+            debug_export_path: None,
         }
     }
 }
@@ -738,6 +768,24 @@ pub struct IntroBuild {
     plan: ResourcePlan,
     sequence: Sequence,
     extra_prgs: Vec<(String, Vec<u8>)>,
+    debug_export: Option<DebugExport>,
+}
+
+#[derive(Debug, Clone)]
+struct DebugExport {
+    directory: PathBuf,
+    frames: Vec<State>,
+}
+
+impl DebugExport {
+    fn write(&self) -> io::Result<()> {
+        fs::create_dir_all(&self.directory)?;
+        for (index, frame) in self.frames.iter().enumerate() {
+            let path = self.directory.join(format!("{index:04}.png"));
+            try_write_png(path, frame)?;
+        }
+        Ok(())
+    }
 }
 
 impl IntroBuild {
@@ -770,6 +818,9 @@ impl IntroBuild {
         let report = render_build_report(&self.name, disk_name, &disk, &self.plan, &ranges, &self.prg)?;
         let report_path = build_report_path(path, &self.name);
         fs::write(report_path, report)?;
+        if let Some(debug_export) = &self.debug_export {
+            debug_export.write()?;
+        }
         Ok(())
     }
 }
@@ -1007,6 +1058,137 @@ fn collect_usage_from_steps(steps: &[SequenceStep], usages: &mut [ResourceUsage]
     }
 }
 
+/// Replays the resolved script against the encoded resources so debug export
+/// renders exactly the frames the authored sequence plays.
+///
+/// `RepeatUntil` has no build-time completion point; one prelude pass and one
+/// back-edge pass are expanded, matching the two passes the planner analyses.
+struct DebugPlayback<'a> {
+    plan: &'a ResourcePlan,
+    state: State,
+    frames: Vec<State>,
+}
+
+impl<'a> DebugPlayback<'a> {
+    fn new(plan: &'a ResourcePlan) -> Self {
+        Self {
+            plan,
+            state: State::default(),
+            frames: Vec::new(),
+        }
+    }
+
+    fn expand(mut self, sequence: &Sequence) -> Result<Vec<State>, PlanError> {
+        self.run_steps(&sequence.steps)?;
+        Ok(self.frames)
+    }
+
+    fn run_steps(&mut self, steps: &[SequenceStep]) -> Result<(), PlanError> {
+        for step in steps {
+            match step {
+                SequenceStep::Init => self.state = State::default(),
+                SequenceStep::Load(_)
+                | SequenceStep::WaitLoaded
+                | SequenceStep::Recycle(_)
+                | SequenceStep::WaitRefreshes(_)
+                | SequenceStep::End => {}
+                SequenceStep::SetPalette { background, foreground } => {
+                    let foreground = Color::from(u8::from(*foreground) & 0x07);
+                    self.state.apply_single_palette(*background, foreground);
+                }
+                SequenceStep::SetPaletteMulticolor { palette } => {
+                    self.state.apply_multicolor_palette(palette.colors);
+                }
+                SequenceStep::PlayFrames {
+                    resource,
+                    offset,
+                    count,
+                    entry,
+                } => {
+                    let start = debug_playback_offset(self.plan, *resource, *offset, *entry)?;
+                    self.play_records(*resource, start, *count)?;
+                }
+                SequenceStep::StreamPart {
+                    previous,
+                    frames,
+                    entry,
+                    rewind_entry,
+                    ..
+                } => {
+                    let first = debug_playback_offset(self.plan, *previous, 0, *entry)?;
+                    self.play_records(*previous, first, *frames)?;
+                    let rewind = debug_playback_offset(self.plan, *previous, 0, *rewind_entry)?;
+                    self.play_records(*previous, rewind, *frames)?;
+                }
+                SequenceStep::RepeatCount { count, prelude, body } => {
+                    if *count == 0 {
+                        continue;
+                    }
+                    if prelude.is_empty() && !body.is_empty() {
+                        for _ in 0..*count {
+                            self.run_steps(body)?;
+                        }
+                    } else {
+                        self.run_steps(prelude)?;
+                        for _ in 1..*count {
+                            self.run_steps(body)?;
+                        }
+                    }
+                }
+                SequenceStep::RepeatUntil { prelude, body, .. } => {
+                    if prelude.is_empty() && !body.is_empty() {
+                        self.run_steps(body)?;
+                        self.run_steps(body)?;
+                    } else {
+                        self.run_steps(prelude)?;
+                        self.run_steps(body)?;
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn play_records(&mut self, resource: ResourceId, start: u16, count: u16) -> Result<(), PlanError> {
+        let mut current_resource = resource;
+        let mut pointer = start;
+        for _ in 0..count {
+            let source = self
+                .plan
+                .resources
+                .iter()
+                .find(|item| item.id == current_resource)
+                .ok_or_else(|| PlanError::InvalidResource(format!("unknown resource id {current_resource}")))?;
+            let mut cursor = usize::from(pointer);
+            let goto = decode_playback_record(&source.encoded_bytes, &mut cursor, &mut self.state)
+                .map_err(|error| PlanError::Evaluation(format!("{}: {error}", source.name)))?;
+            let record_name = source.name.clone();
+            self.frames.push(self.state.clone());
+            if let Some(goto) = goto {
+                current_resource = goto.resource;
+                pointer = goto.offset;
+            } else {
+                pointer = u16::try_from(cursor).map_err(|_| {
+                    PlanError::InvalidResource(format!("{record_name}: playback offset exceeds 65535 bytes"))
+                })?;
+            }
+        }
+        Ok(())
+    }
+}
+
+fn debug_playback_offset(
+    plan: &ResourcePlan,
+    resource: ResourceId,
+    offset: u16,
+    entry: EntryMode,
+) -> Result<u16, PlanError> {
+    match entry {
+        EntryMode::Unresolved | EntryMode::Sequential => plan.frame_offset(resource, offset),
+        EntryMode::Entry(key) => plan.entry_offset(&key),
+    }
+}
+
 /// Builds `main`, `intro_sequence`, `resource_data`, the legacy `engine_data`
 /// placeholder, and the engine modules installed by `add_engine()`.
 fn build_application(
@@ -1076,13 +1258,18 @@ mod tests {
     use super::*;
     use crate::{
         builder::frame::FrameBuilder,
+        charmap::encoding::CharEncoding,
         command::{
             update_chars::{UpdateChar, UpdateCharsU16Encoded},
+            update_chars_1x2::{UpdateChar1x2, UpdateChars1x2Encoded},
             update_text_mode_screen::UpdateTextModeScreen,
+            Command,
         },
         sequence::{BridgeStrategy, EntryKey, EntryMode, PlanError, Predecessor},
     };
+    use c64::{image_container::DefaultImageContainer, image_io::read_png::try_read_png};
     use c64_assembler::generator::{DasmGenerator, Generator};
+    use c64_colors::colors::SRGB;
     use cbm::disk::{file::FileOps, Disk, D64};
     use std::{
         cell::Cell,
@@ -1100,6 +1287,84 @@ mod tests {
             demo.frame(frame.build());
         }
         demo
+    }
+
+    fn demo_with_debug_chars() -> EncodedFrames {
+        let mut demo = EncodedFrames::default();
+
+        let mut first = FrameBuilder::default();
+        first.update_charmap_u16(UpdateCharsU16Encoded {
+            chars: vec![UpdateChar {
+                char: 0x20,
+                data: u64::MAX,
+            }],
+        });
+        first.update_text_mode_screen(UpdateTextModeScreen::filled(0x20));
+        demo.frame(first.build());
+
+        let mut second = FrameBuilder::default();
+        second.update_charmap_u16(UpdateCharsU16Encoded {
+            chars: vec![UpdateChar { char: 0x21, data: 0 }],
+        });
+        demo.frame(second.build());
+
+        demo
+    }
+
+    fn demo_with_single_colour_glyphs() -> EncodedFrames {
+        let mut frame = FrameBuilder::default();
+        frame.update_charmap_u16(UpdateCharsU16Encoded {
+            chars: vec![
+                UpdateChar { char: 0, data: 0 },
+                UpdateChar {
+                    char: 0x20,
+                    data: u64::MAX,
+                },
+            ],
+        });
+        frame.update_text_mode_screen(UpdateTextModeScreen::filled(0x20));
+        let mut demo = EncodedFrames::default();
+        demo.frame(frame.build());
+        demo
+    }
+
+    fn demo_with_multicolour_glyph() -> EncodedFrames {
+        let mut frame = FrameBuilder::default();
+        frame.push(Command::UpdateChars1x2Encoded(UpdateChars1x2Encoded {
+            chars: vec![UpdateChar1x2 {
+                char: 0x20,
+                // Four double-width pixels per row: 00, 01, 10, 11.
+                data: 0x1B1B_1B1B_1B1B_1B1B,
+            }],
+        }));
+        frame.update_text_mode_screen(UpdateTextModeScreen::filled(0x20));
+        let mut demo = EncodedFrames {
+            char_encoding: CharEncoding::OneByTwo,
+            ..Default::default()
+        };
+        demo.frame(frame.build());
+        demo
+    }
+
+    fn temp_debug_root(tag: &str) -> PathBuf {
+        let nanos = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+        let path = std::env::temp_dir().join(format!("c64-intro-debug-{tag}-{}-{nanos}", std::process::id()));
+        fs::create_dir_all(&path).unwrap();
+        path
+    }
+
+    fn png_names(directory: &Path) -> Vec<String> {
+        let mut names = fs::read_dir(directory)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .collect::<Vec<_>>();
+        names.sort();
+        names
+    }
+
+    fn pixel(image: &DefaultImageContainer, x: usize, y: usize) -> (u8, u8, u8) {
+        let offset = (y * image.width + x) * image.components_per_pixel;
+        (image.buffer[offset], image.buffer[offset + 1], image.buffer[offset + 2])
     }
 
     /// Every frame changes the glyph that the visible screen uses, so replaying
@@ -1924,5 +2189,225 @@ mod tests {
             target_offset: 0,
         }];
         assert_eq!(resource_encoding_order(2, &reversed_dependency), vec![1, 0]);
+    }
+
+    #[test]
+    fn debug_export_writes_frames_and_charset_flags_only_on_disk_write() {
+        let root = temp_debug_root("frames");
+        let disk_path = root.join("development.D64");
+        let export_directory = root.join("debug").join("intro");
+
+        let build = Intro::new("intro_main")
+            .enable_debug()
+            .debug_export(&export_directory)
+            .resource_encoded("act", &demo_with_debug_chars())
+            .script(|script| {
+                script.load("act");
+                script.wait_loaded();
+                script.play("act");
+                Ok(())
+            })
+            .unwrap();
+
+        assert!(!export_directory.exists());
+        assert_eq!(build.debug_export.as_ref().unwrap().frames.len(), 2);
+
+        build.write_disk(&disk_path, "development", b"FYR", "intro").unwrap();
+
+        assert_eq!(png_names(&export_directory), vec!["0000.png", "0001.png"]);
+
+        let first = try_read_png(export_directory.join("0000.png")).unwrap();
+        assert_eq!((first.width, first.height), (520, 200));
+        assert_eq!(pixel(&first, 0, 0), (255, 255, 255));
+        // Charset slot $20 is both new and used: yellow border.
+        assert_eq!(pixel(&first, 320, 20), (255, 255, 0));
+
+        let second = try_read_png(export_directory.join("0001.png")).unwrap();
+        assert_eq!(pixel(&second, 0, 0), (255, 255, 255));
+        // Slot $20 is used only (green); slot $21 is new only (red).
+        assert_eq!(pixel(&second, 320, 20), (0, 255, 0));
+        assert_eq!(pixel(&second, 330, 20), (255, 0, 0));
+
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn debug_export_renders_active_single_and_multicolour_palettes() {
+        let root = temp_debug_root("palettes");
+        let disk_path = root.join("development.D64");
+        let export_directory = root.join("debug").join("intro");
+        let multicolour = Palette4 {
+            colors: [Color::Black, Color::Red, Color::Green, Color::Blue],
+        };
+
+        Intro::new("intro_main")
+            .allow_absolute_entry(true)
+            .enable_debug()
+            .debug_export(&export_directory)
+            .resource_encoded("single", &demo_with_single_colour_glyphs())
+            .resource_encoded("multi", &demo_with_multicolour_glyph())
+            .script(|script| {
+                script.load("single");
+                script.wait_loaded();
+                script.palette(Color::Blue, Color::Yellow);
+                script.play("single");
+                script.load("multi");
+                script.wait_loaded();
+                script.palette_multicolor(multicolour);
+                script.play("multi");
+                Ok(())
+            })
+            .unwrap()
+            .write_disk(&disk_path, "development", b"FYR", "intro")
+            .unwrap();
+
+        assert_eq!(png_names(&export_directory), vec!["0000.png", "0001.png"]);
+        let rgb = |color: Color| {
+            let color = SRGB::from(color);
+            (color.r, color.g, color.b)
+        };
+
+        let single = try_read_png(export_directory.join("0000.png")).unwrap();
+        assert_eq!(pixel(&single, 0, 0), rgb(Color::Yellow));
+        assert_eq!(pixel(&single, 321, 21), rgb(Color::Yellow));
+        assert_eq!(pixel(&single, 321, 1), rgb(Color::Blue));
+        assert_eq!(pixel(&single, 500, 100), rgb(Color::Blue));
+
+        let multi = try_read_png(export_directory.join("0001.png")).unwrap();
+        assert_eq!(pixel(&multi, 0, 0), rgb(Color::Black));
+        assert_eq!(pixel(&multi, 2, 0), rgb(Color::Red));
+        assert_eq!(pixel(&multi, 4, 0), rgb(Color::Green));
+        assert_eq!(pixel(&multi, 6, 0), rgb(Color::Blue));
+        assert_eq!(pixel(&multi, 321, 21), rgb(Color::Black));
+        assert_eq!(pixel(&multi, 323, 21), rgb(Color::Red));
+        assert_eq!(pixel(&multi, 325, 21), rgb(Color::Green));
+        assert_eq!(pixel(&multi, 327, 21), rgb(Color::Blue));
+
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn debug_export_runs_condition_loops_twice_and_counted_loops_by_count() {
+        let root = temp_debug_root("loops");
+        let disk_path = root.join("development.D64");
+        let export_directory = root.join("debug").join("intro");
+
+        Intro::new("intro_main")
+            .enable_debug()
+            .debug_export(&export_directory)
+            .resource_encoded("act", &demo_with_frames(1))
+            .script(|script| {
+                script.load("act");
+                script.wait_loaded();
+                script.repeat_until(Condition::LoadComplete, |body| {
+                    body.play("act");
+                });
+                script.repeat_count(3, |body| {
+                    body.play("act");
+                });
+                Ok(())
+            })
+            .unwrap()
+            .write_disk(&disk_path, "development", b"FYR", "intro")
+            .unwrap();
+
+        assert_eq!(
+            png_names(&export_directory),
+            vec!["0000.png", "0001.png", "0002.png", "0003.png", "0004.png"]
+        );
+
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn debug_export_follows_generated_entry_records() {
+        let root = temp_debug_root("entries");
+        let disk_path = root.join("development.D64");
+        let export_directory = root.join("debug").join("intro");
+        let act1 = demo_with_changing_charset(3);
+        let act2 = demo_with_debug_chars();
+
+        Intro::new("intro_main")
+            .drive_ready_refreshes(DEFAULT_DRIVE_READY_REFRESHES)
+            .allow_absolute_entry(true)
+            .enable_debug()
+            .debug_export(&export_directory)
+            .resource_encoded("act1", &act1)
+            .resource_encoded("act2", &act2)
+            .script(|script| {
+                script.load("act1");
+                script.wait_loaded();
+                script.load("act2");
+                script.repeat_until(Condition::LoadComplete, |body| {
+                    body.play("act1");
+                });
+                script.play("act2");
+                Ok(())
+            })
+            .unwrap()
+            .write_disk(&disk_path, "development", b"FYR", "intro")
+            .unwrap();
+
+        assert_eq!(
+            png_names(&export_directory),
+            vec!["0000.png", "0001.png", "0002.png", "0003.png", "0004.png", "0005.png", "0006.png", "0007.png"]
+        );
+        let last = try_read_png(export_directory.join("0007.png")).unwrap();
+        // Act 2 is entered through a generated record: its first frame runs
+        // through the bridge and GOTO, then its native second frame updates
+        // charset slot $21.
+        assert_eq!(pixel(&last, 320, 20), (0, 255, 0));
+        assert_eq!(pixel(&last, 330, 20), (255, 0, 0));
+
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn debug_export_requires_debug_to_be_enabled() {
+        let root = temp_debug_root("disabled");
+        let disk_path = root.join("development.D64");
+        let export_directory = root.join("debug").join("intro");
+
+        let build = Intro::new("intro_main")
+            .debug_export(&export_directory)
+            .resource_encoded("act", &demo_with_frames(1))
+            .script(|script| {
+                script.load("act");
+                script.wait_loaded();
+                script.play("act");
+                Ok(())
+            })
+            .unwrap();
+        assert!(build.debug_export.is_none());
+
+        build.write_disk(&disk_path, "development", b"FYR", "intro").unwrap();
+        assert!(!export_directory.exists());
+
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn debug_export_io_errors_are_reported_not_panics() {
+        let root = temp_debug_root("error");
+        let disk_path = root.join("development.D64");
+        let export_path = root.join("blocked");
+        fs::write(&export_path, b"not a directory").unwrap();
+
+        let error = Intro::new("intro_main")
+            .enable_debug()
+            .debug_export(&export_path)
+            .resource_encoded("act", &demo_with_frames(1))
+            .script(|script| {
+                script.load("act");
+                script.wait_loaded();
+                script.play("act");
+                Ok(())
+            })
+            .unwrap()
+            .write_disk(&disk_path, "development", b"FYR", "intro")
+            .unwrap_err();
+        assert!(matches!(error, IntroError::Io(_)));
+
+        fs::remove_dir_all(root).unwrap();
     }
 }

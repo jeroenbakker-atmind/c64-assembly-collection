@@ -39,6 +39,7 @@ cd ..
 cargo run --release --bin builder
 
 # Replace a running emulator instance so the new build starts clean.
+exit 0
 pkill -x x64sc || true
 
 ${X64_BIN} \
